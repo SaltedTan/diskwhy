@@ -486,6 +486,25 @@ fn disabled_base_mount_identity_guards_follow_the_listed_snap_type() {
             );
         }
         let bound_usr = processes(app_root, 0);
+        let base_root = format!("30 1 {major}:{minor} / / ro - squashfs /dev/loop1 ro\n");
+        let subtree_root = format!("30 1 {major}:{minor} /usr / ro - squashfs /dev/loop1 ro\n");
+        for (mounts, root, is_in_use) in [
+            (base_root.as_str(), None, is_base),
+            (base_root.as_str(), app_root, false),
+            (subtree_root.as_str(), None, false),
+        ] {
+            fs::write(&mountinfo, mounts).unwrap();
+            let guard = open_guard(check(&processes(root, 0)));
+            assert_eq!(
+                guard.status == GuardStatus::Block,
+                is_in_use,
+                "{kind} {guard:?}"
+            );
+            if is_in_use {
+                assert!(guard.detail.contains("filesystem root"));
+            }
+        }
+
         let direct_usr = format!("34 30 {major}:{minor} /usr /usr ro - squashfs /dev/loop1 ro\n");
         let bound_file = format!(
             "34 30 {major}:{minor} /usr/lib/libc.so.6 /usr/lib/libc.so.6 ro - squashfs /dev/loop1 ro\n"
@@ -558,6 +577,7 @@ fn disabled_base_mount_identity_guards_follow_the_listed_snap_type() {
         }
 
         if is_base {
+            fs::write(&mountinfo, &base_root).unwrap();
             let id = found[0].id.clone();
             let selection = Selection {
                 tier: None,
@@ -608,18 +628,25 @@ fn disabled_base_mount_identity_guards_follow_the_listed_snap_type() {
             assert!(checks[0].item.guards.iter().any(|g| {
                 g.name == "in-use-open"
                     && g.status == GuardStatus::Block
-                    && g.detail.contains("runtime mounts")
+                    && g.detail.contains("filesystem root")
             }));
         }
 
-        symlink(&tmpfs, pid_dir.join("root")).unwrap();
+        symlink(&mount, pid_dir.join("root")).unwrap();
         let sampled = Processes::read_from(&proc_dir);
-        assert_eq!(sampled.procs[0].root, app_root);
+        assert_eq!(sampled.procs[0].root, None);
+        let guard = open_guard(check(&sampled));
+        if is_base {
+            assert_eq!(guard.status, GuardStatus::Block, "{kind} {guard:?}");
+            assert!(guard.detail.contains("is the filesystem root"));
+        } else {
+            assert_eq!(guard.status, GuardStatus::Pass, "{kind} {guard:?}");
+        }
         fs::remove_file(pid_dir.join("root")).unwrap();
         fs::remove_file(&mountinfo).unwrap();
         for threads in [2, 1] {
             write_stat("Z", threads);
-            let guard = open_guard(check(&sampled));
+            let guard = open_guard(check(&bound_usr));
             assert_eq!(guard.status, GuardStatus::Pass, "{kind} {guard:?}");
             assert_eq!(
                 guard.detail.contains("process mounts could not be checked"),

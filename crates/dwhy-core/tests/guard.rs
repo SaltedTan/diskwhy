@@ -4,7 +4,6 @@
 //! `sleep` on PATH.
 
 use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -739,8 +738,7 @@ fn a_process_working_inside_blocks() {
     let child = sleep_in(&target.join("deep"), Stdio::null());
     let procs = processes_with(child.0.id(), |p| p.name == "sleep");
     let sleep = procs.procs.iter().find(|p| p.pid == child.0.id()).unwrap();
-    let host = fs::metadata("/").unwrap();
-    assert_eq!(sleep.root, Some((host.dev(), host.ino())));
+    assert_eq!(sleep.root, None);
     let (tier, g) = guards_with(&b, &target, &ctx(), &procs);
     assert_eq!(tier, Tier::Blocked);
     let c = get(&g, "in-use-cwd");

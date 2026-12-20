@@ -161,8 +161,7 @@ impl Processes {
             let dir = e.path();
             let cwd = read_link(&dir.join("cwd"));
             let exe = read_link(&dir.join("exe"));
-            let root = process_root(&dir.join("root"));
-            if cwd.is_none() && exe.is_none() && root.is_none() {
+            if cwd.is_none() && exe.is_none() {
                 if !live_userspace_process(&dir) {
                     continue;
                 }
@@ -191,13 +190,23 @@ impl Processes {
             out.procs.push(Proc {
                 pid,
                 name,
-                root,
+                root: None,
                 cwd,
                 open,
             });
         }
         out.procs.sort_by_key(|p| p.pid);
         out
+    }
+
+    fn with_roots(&self, proc_dir: &Path) -> Processes {
+        let mut sampled = self.clone();
+        for proc in &mut sampled.procs {
+            proc.root = proc
+                .root
+                .or_else(|| process_root(&proc_dir.join(proc.pid.to_string()).join("root")));
+        }
+        sampled
     }
 }
 
@@ -385,6 +394,7 @@ pub fn check(findings: &mut [Finding], tree: &ScanTree, ctx: &DetectContext, pro
             (*r, state)
         })
         .collect();
+    let snap_processes = OnceCell::new();
     let snap_mount_evidence = OnceCell::new();
     for (f, root_change) in findings.iter_mut().zip(root_changes) {
         let mut results = Vec::new();
@@ -393,7 +403,13 @@ pub fn check(findings: &mut [Finding], tree: &ScanTree, ctx: &DetectContext, pro
             if process_guarded(f) {
                 let roots = process_roots(f, &root);
                 results.push(in_use_cwd(&roots.paths, procs));
-                results.push(in_use_open(&roots, procs, &snap_mount_evidence));
+                let open_procs = match &procs.proc_dir {
+                    Some(proc_dir) if !roots.snap_mounts.is_empty() => {
+                        snap_processes.get_or_init(|| procs.with_roots(proc_dir))
+                    }
+                    _ => procs,
+                };
+                results.push(in_use_open(&roots, open_procs, &snap_mount_evidence));
             }
             if let Some(detail) = root_change {
                 plan::add_changed_guard(&mut results, detail);
@@ -707,7 +723,7 @@ impl<'a> SnapMountEvidence<'a> {
                     continue;
                 }
             };
-            let devices: HashSet<_> = table
+            let mut devices: HashSet<_> = table
                 .mounts
                 .iter()
                 .filter(|m| {
@@ -720,6 +736,12 @@ impl<'a> SnapMountEvidence<'a> {
                 })
                 .map(|m| m.dev())
                 .collect();
+            if proc.root.is_none()
+                && let Some(root) = table.at(Path::new("/"))
+                && root.is_whole_filesystem()
+            {
+                devices.insert(root.dev());
+            }
             for dev in devices {
                 evidence.users.entry(dev).or_default().push(proc);
             }
@@ -789,7 +811,7 @@ fn in_use_open<'a>(
                 name: "in-use-open".into(),
                 status: GuardStatus::Block,
                 detail: format!(
-                    "{} supplies runtime mounts for {}",
+                    "{} supplies the filesystem root or runtime mounts for {}",
                     mount.display(),
                     named(hits)
                 ),
