@@ -405,26 +405,48 @@ fn disabled_base_mount_identity_guards_follow_the_listed_snap_type() {
         ]});
         write(&snaps(&b).join("core22_1612.snap"), 2 * MIB, 3);
         let mount = b.join(mount_dir).join("core22/1612");
-        fs::create_dir_all(mount.join("usr")).unwrap();
-        let active_usr = b.join(mount_dir).join("core22/1663/usr");
-        fs::create_dir_all(&active_usr).unwrap();
+        fs::create_dir_all(&mount).unwrap();
         let tmpfs = b.join("app-root");
         fs::create_dir(&tmpfs).unwrap();
+        let proc_dir = b.join("proc");
+        let pid_dir = proc_dir.join("4242");
+        fs::create_dir_all(&pid_dir).unwrap();
+        fs::create_dir_all(proc_dir.join("self")).unwrap();
+        let mountinfo = pid_dir.join("mountinfo");
+        let host_mountinfo = proc_dir.join("self/mountinfo");
+        let m = fs::metadata(&mount).unwrap();
+        let major = rustix::fs::major(m.dev());
+        let minor = rustix::fs::minor(m.dev());
+        let other_minor = minor ^ 1;
+        let host_revision = format!(
+            "25 1 {major}:{minor} / {} ro - squashfs /dev/loop1 ro\n",
+            mount.display()
+        );
+        fs::write(&host_mountinfo, &host_revision).unwrap();
+        let global_mounts = format!(
+            "30 1 {major}:{other_minor} / / rw - tmpfs tmpfs rw\n\
+             31 30 {major}:{minor} / /snap/core22/1612 ro - squashfs /dev/loop1 ro\n\
+             32 30 {major}:{minor} / /var/lib/snapd/snap/core22/1612 ro - squashfs /dev/loop1 ro\n\
+             33 30 {major}:{minor} / /var/lib/snapd/hostfs/snap/core22/1612 ro - squashfs /dev/loop1 ro\n"
+        );
+        let current_usr =
+            format!("34 30 {major}:{other_minor} /usr /usr ro - squashfs /dev/loop2 ro\n");
+        fs::write(&mountinfo, format!("{global_mounts}{current_usr}")).unwrap();
         let det =
             SnapRevisions::with_listing(snapd_root(&b), Ok(serde_json::to_vec(&body).unwrap()));
         let tree = scan_tree(&b);
         let cx = root_ctx();
         let found = det.detect(&tree, &cx).unwrap();
-        let processes = |root, root_usr, unreadable| Processes {
+        let processes = |root, unreadable| Processes {
             procs: vec![Proc {
                 pid: 4242,
                 name: "firefox".into(),
                 root,
-                root_usr,
                 cwd: Some("/".into()),
                 open: vec!["/usr/lib/libc.so.6".into()],
             }],
             unreadable,
+            proc_dir: Some(proc_dir.clone()),
         };
         let check = |procs: &Processes| {
             let mut findings = found.clone();
@@ -442,20 +464,16 @@ fn disabled_base_mount_identity_guards_follow_the_listed_snap_type() {
             (st.dev(), st.ino())
         };
         let host = fs::metadata("/").unwrap();
-        let m = fs::metadata(&mount).unwrap();
         let app_root = Some(identity(&tmpfs));
-        let usr = identity(&mount.join("usr"));
-        for (root, root_usr, unreadable, incomplete) in [
-            (None, None, 0, true),
-            (Some((host.dev(), host.ino())), None, 0, false),
-            (Some((m.dev() ^ 1, m.ino())), None, 0, false),
-            (Some((m.dev(), m.ino() ^ 1)), None, 0, false),
-            (app_root, Some(Ok(identity(&active_usr))), 0, false),
-            (app_root, Some(Ok((usr.0 ^ 1, usr.1))), 0, false),
-            (app_root, Some(Err(rustix::io::Errno::ACCESS)), 0, true),
-            (app_root, None, 1, true),
+        for (root, unreadable, incomplete) in [
+            (None, 0, true),
+            (Some((host.dev(), host.ino())), 0, false),
+            (Some((m.dev() ^ 1, m.ino())), 0, false),
+            (Some((m.dev(), m.ino() ^ 1)), 0, false),
+            (app_root, 0, false),
+            (app_root, 1, true),
         ] {
-            let idle = check(&processes(root, root_usr, unreadable));
+            let idle = check(&processes(root, unreadable));
             assert_eq!(idle.tier, Tier::Review, "{kind} {root:?}");
             assert_eq!(
                 open_guard(idle)
@@ -464,14 +482,22 @@ fn disabled_base_mount_identity_guards_follow_the_listed_snap_type() {
                 is_base && incomplete
             );
         }
-        let bound_usr = processes(app_root, Some(Ok(usr)), 0);
-        for (running, expected) in [
+        let bound_usr = processes(app_root, 0);
+        let direct_usr = format!("34 30 {major}:{minor} /usr /usr ro - squashfs /dev/loop1 ro\n");
+        let writable_mimic = format!(
+            "34 30 0:254 / /usr rw - tmpfs tmpfs rw\n\
+             35 34 {major}:{minor} /usr/lib /usr/lib ro - squashfs /dev/loop1 ro\n"
+        );
+        for (running, mounts, expected) in [
             (
-                processes(Some((m.dev(), m.ino())), None, 0),
+                processes(Some((m.dev(), m.ino())), 0),
+                "",
                 "filesystem root",
             ),
-            (bound_usr.clone(), "/usr mount"),
+            (bound_usr.clone(), direct_usr.as_str(), "runtime mounts"),
+            (bound_usr.clone(), writable_mimic.as_str(), "runtime mounts"),
         ] {
+            fs::write(&mountinfo, format!("{global_mounts}{mounts}")).unwrap();
             let guard = open_guard(check(&running));
             if is_base {
                 assert_eq!(guard.status, GuardStatus::Block, "{kind} {guard:?}");
@@ -482,7 +508,19 @@ fn disabled_base_mount_identity_guards_follow_the_listed_snap_type() {
                 assert_eq!(guard.status, GuardStatus::Pass, "{kind} {guard:?}");
             }
         }
-        let mut prefixed = processes(app_root, None, 0);
+        fs::write(
+            &host_mountinfo,
+            format!("1 0 {major}:{minor} / / rw - ext4 /dev/sda rw\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            open_guard(check(&bound_usr)).status,
+            GuardStatus::Pass,
+            "{kind}"
+        );
+        fs::write(&host_mountinfo, &host_revision).unwrap();
+
+        let mut prefixed = processes(app_root, 0);
         prefixed.procs[0].open = vec![Path::new("/").join(mount_dir).join("core22/1612/lib.so")];
         assert_eq!(
             open_guard(check(&prefixed)).status,
@@ -541,24 +579,40 @@ fn disabled_base_mount_identity_guards_follow_the_listed_snap_type() {
             assert!(checks[0].item.guards.iter().any(|g| {
                 g.name == "in-use-open"
                     && g.status == GuardStatus::Block
-                    && g.detail.contains("/usr mount")
+                    && g.detail.contains("runtime mounts")
             }));
         }
 
+        symlink(&tmpfs, pid_dir.join("root")).unwrap();
+        let sampled = Processes::read_from(&proc_dir);
+        assert_eq!(sampled.procs[0].root, app_root);
+        fs::remove_file(pid_dir.join("root")).unwrap();
+        fs::remove_file(&mountinfo).unwrap();
+        for threads in [2, 1] {
+            fs::write(
+                pid_dir.join("stat"),
+                format!("4242 (firefox) Z 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 {threads} 0 400\n"),
+            )
+            .unwrap();
+            let guard = open_guard(check(&sampled));
+            assert_eq!(guard.status, GuardStatus::Pass, "{kind} {guard:?}");
+            assert_eq!(
+                guard.detail.contains("process mounts could not be checked"),
+                is_base && threads > 1,
+                "{kind} {guard:?}"
+            );
+        }
+
         if !running_as_root() {
-            for inaccessible in [mount.parent().unwrap(), mount.as_path()] {
-                let _restore = Chmod(
-                    inaccessible.to_owned(),
-                    fs::metadata(inaccessible).unwrap().mode(),
-                );
-                fs::set_permissions(inaccessible, fs::Permissions::from_mode(0o000)).unwrap();
-                let guard = open_guard(check(&Processes::default()));
-                if is_base {
-                    assert_eq!(guard.status, GuardStatus::Block, "{kind} {guard:?}");
-                    assert!(guard.detail.contains("cannot check snap mount"));
-                } else {
-                    assert_eq!(guard.status, GuardStatus::Pass, "{kind} {guard:?}");
-                }
+            let parent = mount.parent().unwrap();
+            let _restore = Chmod(parent.to_owned(), fs::metadata(parent).unwrap().mode());
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o000)).unwrap();
+            let guard = open_guard(check(&Processes::default()));
+            if is_base {
+                assert_eq!(guard.status, GuardStatus::Block, "{kind} {guard:?}");
+                assert!(guard.detail.contains("cannot check snap mount"));
+            } else {
+                assert_eq!(guard.status, GuardStatus::Pass, "{kind} {guard:?}");
             }
         }
     }
@@ -596,7 +650,6 @@ fn a_parallel_instance_running_from_its_disabled_revision_blocks() {
             &cx,
             &Processes {
                 procs: vec![Proc {
-                    root_usr: None,
                     root: None,
                     pid: 4545,
                     name: "firefox".into(),
@@ -604,6 +657,7 @@ fn a_parallel_instance_running_from_its_disabled_revision_blocks() {
                     open: vec![PathBuf::from(open)],
                 }],
                 unreadable: 0,
+                proc_dir: None,
             },
             "host".into(),
             PlanScan {
@@ -969,7 +1023,6 @@ fn plan_and_apply_remove_one_revision_and_skip_it_once_reverted() {
     // A process with the .snap file open: blocked.
     let busy = Processes {
         procs: vec![Proc {
-            root_usr: None,
             root: None,
             pid: 4242,
             name: "unsquashfs".into(),
@@ -977,6 +1030,7 @@ fn plan_and_apply_remove_one_revision_and_skip_it_once_reverted() {
             open: vec![file.clone()],
         }],
         unreadable: 0,
+        proc_dir: None,
     };
     let plan = plan_with(&busy);
     assert!(plan.items.is_empty(), "{plan:?}");
@@ -1000,7 +1054,6 @@ fn plan_and_apply_remove_one_revision_and_skip_it_once_reverted() {
     ] {
         let running = Processes {
             procs: vec![Proc {
-                root_usr: None,
                 root: None,
                 pid: 4343,
                 name: "firefox".into(),
@@ -1008,6 +1061,7 @@ fn plan_and_apply_remove_one_revision_and_skip_it_once_reverted() {
                 open: vec![PathBuf::from(open)],
             }],
             unreadable: 0,
+            proc_dir: None,
         };
         let plan = plan_with(&running);
         assert!(plan.items.is_empty(), "{cwd} {open}: {plan:?}");
@@ -1024,7 +1078,6 @@ fn plan_and_apply_remove_one_revision_and_skip_it_once_reverted() {
     // prefix, do not block the disabled one.
     let other = Processes {
         procs: vec![Proc {
-            root_usr: None,
             root: None,
             pid: 4444,
             name: "firefox".into(),
@@ -1036,12 +1089,14 @@ fn plan_and_apply_remove_one_revision_and_skip_it_once_reverted() {
             ],
         }],
         unreadable: 0,
+        proc_dir: None,
     };
     assert_eq!(plan_with(&other).items.len(), 1);
 
     let idle = Processes {
         procs: vec![],
         unreadable: 0,
+        proc_dir: None,
     };
     let plan = plan_with(&idle);
     assert_eq!(plan.items.len(), 1, "{plan:?}");

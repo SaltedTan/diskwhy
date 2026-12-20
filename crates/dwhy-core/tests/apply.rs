@@ -874,7 +874,6 @@ fn guards_run_again_at_apply() {
     let plan = make_plan(&b, found.clone());
     let procs = Processes {
         procs: vec![Proc {
-            root_usr: None,
             root: None,
             pid: 777,
             name: "pip".into(),
@@ -882,6 +881,7 @@ fn guards_run_again_at_apply() {
             open: vec![],
         }],
         unreadable: 0,
+        proc_dir: None,
     };
     let checks = apply::evaluate(
         &plan,

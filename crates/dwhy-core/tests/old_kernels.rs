@@ -1010,6 +1010,7 @@ fn idle() -> Processes {
     Processes {
         procs: vec![],
         unreadable: 0,
+        proc_dir: None,
     }
 }
 
@@ -1036,7 +1037,6 @@ fn plan_blocks_what_the_guards_block() {
     // A process working in the version's modules directory.
     let busy = Processes {
         procs: vec![Proc {
-            root_usr: None,
             root: None,
             pid: 4242,
             name: "modinfo".into(),
@@ -1044,6 +1044,7 @@ fn plan_blocks_what_the_guards_block() {
             open: vec![],
         }],
         unreadable: 0,
+        proc_dir: None,
     };
     let plan = select(&fx, 9, &busy);
     assert!(plan.items.is_empty(), "{plan:?}");
@@ -1056,7 +1057,6 @@ fn plan_blocks_what_the_guards_block() {
     // ... but not in another kernel's.
     let other = Processes {
         procs: vec![Proc {
-            root_usr: None,
             root: None,
             pid: 4242,
             name: "modinfo".into(),
@@ -1064,13 +1064,13 @@ fn plan_blocks_what_the_guards_block() {
             open: vec![fx.modules(12).join("kernel/fs/big.ko")],
         }],
         unreadable: 0,
+        proc_dir: None,
     };
     assert_eq!(select(&fx, 9, &other).items.len(), 1);
 
     // A DKMS build in the version's headers.
     let dkms = Processes {
         procs: vec![Proc {
-            root_usr: None,
             root: None,
             pid: 4343,
             name: "make".into(),
@@ -1081,6 +1081,7 @@ fn plan_blocks_what_the_guards_block() {
             open: vec![],
         }],
         unreadable: 0,
+        proc_dir: None,
     };
     let plan = select(&fx, 9, &dkms);
     assert!(plan.items.is_empty(), "{plan:?}");
@@ -1097,7 +1098,6 @@ fn plan_blocks_what_the_guards_block() {
     ] {
         let perf = Processes {
             procs: vec![Proc {
-                root_usr: None,
                 root: None,
                 pid: 4444,
                 name: "perf".into(),
@@ -1105,13 +1105,13 @@ fn plan_blocks_what_the_guards_block() {
                 open: vec![fx.root.join(&tool)],
             }],
             unreadable: 0,
+            proc_dir: None,
         };
         assert!(select(&fx, 9, &perf).items.is_empty(), "{tool}");
     }
     // ... but not another kernel's headers and tools.
     let elsewhere = Processes {
         procs: vec![Proc {
-            root_usr: None,
             root: None,
             pid: 4545,
             name: "make".into(),
@@ -1123,6 +1123,7 @@ fn plan_blocks_what_the_guards_block() {
             ],
         }],
         unreadable: 0,
+        proc_dir: None,
     };
     assert_eq!(select(&fx, 9, &elsewhere).items.len(), 1);
 }

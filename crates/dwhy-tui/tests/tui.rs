@@ -2670,7 +2670,6 @@ fn a_guard_blocks_a_marked_finding_in_the_plan() {
     press(&mut app, &[KeyCode::Char('p')]);
     let procs = Processes {
         procs: vec![Proc {
-            root_usr: None,
             root: None,
             pid: 4242,
             name: "cargo".into(),
@@ -2678,6 +2677,7 @@ fn a_guard_blocks_a_marked_finding_in_the_plan() {
             open: Vec::new(),
         }],
         unreadable: 0,
+        proc_dir: None,
     };
     run_build(&mut app, &procs);
     let p = plan_of(&app);

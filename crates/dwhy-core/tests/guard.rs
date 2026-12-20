@@ -732,31 +732,6 @@ fn process_coverage_distinguishes_a_live_thread_group_from_an_exited_process() {
 }
 
 #[test]
-fn a_process_usr_directory_is_read_without_following_usr_symlinks() {
-    let (_t, b) = base();
-    let proc_dir = b.join("proc");
-    let root = b.join("root");
-    let other_root = b.join("other-root");
-    fs::create_dir_all(root.join("usr")).unwrap();
-    fs::create_dir(&other_root).unwrap();
-    std::os::unix::fs::symlink(root.join("usr"), other_root.join("usr")).unwrap();
-    for (pid, root) in [(42_000_000, &root), (42_000_001, &other_root)] {
-        let dir = proc_dir.join(pid.to_string());
-        fs::create_dir_all(&dir).unwrap();
-        std::os::unix::fs::symlink(root, dir.join("root")).unwrap();
-    }
-
-    let procs = Processes::read_from(&proc_dir);
-    let [direct, linked] = procs.procs.as_slice() else {
-        panic!("unexpected process records: {procs:?}");
-    };
-    let usr = fs::metadata(root.join("usr")).unwrap();
-    assert_eq!(direct.root_usr, Some(Ok((usr.dev(), usr.ino()))));
-    assert!(linked.root.is_some());
-    assert_eq!(linked.root_usr, None);
-}
-
-#[test]
 fn a_process_working_inside_blocks() {
     let (_t, b) = base();
     let target = b.join("busy");
@@ -806,7 +781,6 @@ fn injected_processes_are_used() {
     write(&target.join("f"), "x");
     let procs = Processes {
         procs: vec![Proc {
-            root_usr: None,
             root: None,
             pid: 7,
             name: "python3".into(),
@@ -814,6 +788,7 @@ fn injected_processes_are_used() {
             open: vec![target.join("f")],
         }],
         unreadable: 2,
+        proc_dir: None,
     };
     let (_, g) = guards_with(&b, &target, &ctx(), &procs);
     assert!(get(&g, "in-use-open").detail.contains("python3 (pid 7)"));

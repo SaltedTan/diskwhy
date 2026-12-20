@@ -276,7 +276,6 @@ fn guard_blocked_finding_moves_to_blocked() {
     let busy = dir(&b.join("cache"));
     let procs = Processes {
         procs: vec![Proc {
-            root_usr: None,
             root: None,
             pid: 4242,
             name: "uv".into(),
@@ -284,6 +283,7 @@ fn guard_blocked_finding_moves_to_blocked() {
             open: vec![],
         }],
         unreadable: 0,
+        proc_dir: None,
     };
     let p = build(&b, tiers(&b), &Selection::default(), &procs);
     assert!(p.items.is_empty());
@@ -305,7 +305,6 @@ fn only_a_named_blocked_finding_counts_as_selected_blocked() {
     let busy = dir(&b.join("cache"));
     let procs = Processes {
         procs: vec![Proc {
-            root_usr: None,
             root: None,
             pid: 4242,
             name: "uv".into(),
@@ -313,6 +312,7 @@ fn only_a_named_blocked_finding_counts_as_selected_blocked() {
             open: vec![],
         }],
         unreadable: 0,
+        proc_dir: None,
     };
     // Picked by the default ceiling: listed as blocked, not a skip.
     let by_tier = build(&b, tiers(&b), &Selection::default(), &procs);
@@ -1322,7 +1322,6 @@ fn free_skips_guard_blocked_and_advice_only_findings() {
     let busy = dir(&b.join("busy"));
     let procs = Processes {
         procs: vec![Proc {
-            root_usr: None,
             root: None,
             pid: 4242,
             name: "uv".into(),
@@ -1330,6 +1329,7 @@ fn free_skips_guard_blocked_and_advice_only_findings() {
             open: vec![],
         }],
         unreadable: 0,
+        proc_dir: None,
     };
     let mut advice = finding(
         "user-cache",
