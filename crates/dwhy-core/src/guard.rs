@@ -131,7 +131,7 @@ pub struct Proc {
 #[derive(Debug, Clone, Default)]
 pub struct Processes {
     pub procs: Vec<Proc>,
-    /// Live processes whose details could not be read.
+    /// Live processes whose path checks were skipped.
     pub unreadable: usize,
     pub proc_dir: Option<PathBuf>,
 }
@@ -161,29 +161,31 @@ impl Processes {
             let dir = e.path();
             let cwd = read_link(&dir.join("cwd"));
             let exe = read_link(&dir.join("exe"));
+            let mut open = Vec::new();
             if cwd.is_none() && exe.is_none() {
                 if !live_userspace_process(&dir) {
                     continue;
                 }
                 out.unreadable += 1;
-            }
-            let mut open: Vec<PathBuf> = exe.into_iter().collect();
-            if let Ok(fds) = std::fs::read_dir(dir.join("fd")) {
-                open.extend(fds.flatten().filter_map(|fd| read_link(&fd.path())));
-            }
-            if let Ok(maps) = std::fs::read_to_string(dir.join("maps")) {
-                for line in maps.lines() {
-                    // address perms offset dev inode path
-                    if let Some(p) = line.splitn(6, char::is_whitespace).nth(5) {
-                        let p = strip_deleted(p.trim());
-                        if p.starts_with('/') {
-                            open.push(PathBuf::from(p));
+            } else {
+                open.extend(exe);
+                if let Ok(fds) = std::fs::read_dir(dir.join("fd")) {
+                    open.extend(fds.flatten().filter_map(|fd| read_link(&fd.path())));
+                }
+                if let Ok(maps) = std::fs::read_to_string(dir.join("maps")) {
+                    for line in maps.lines() {
+                        // address perms offset dev inode path
+                        if let Some(p) = line.splitn(6, char::is_whitespace).nth(5) {
+                            let p = strip_deleted(p.trim());
+                            if p.starts_with('/') {
+                                open.push(PathBuf::from(p));
+                            }
                         }
                     }
                 }
+                open.sort();
+                open.dedup();
             }
-            open.sort();
-            open.dedup();
             let name = std::fs::read_to_string(dir.join("comm"))
                 .map(|s| s.trim().to_string())
                 .unwrap_or_default();
@@ -654,9 +656,12 @@ fn named(procs: &[&Proc]) -> String {
     )
 }
 
-fn unread_note(procs: &Processes) -> String {
+fn unread_path_note(procs: &Processes) -> String {
     if procs.unreadable > 0 {
-        format!("; {} live processes could not be checked", procs.unreadable)
+        format!(
+            "; incomplete process path checks ({} skipped)",
+            procs.unreadable
+        )
     } else {
         String::new()
     }
@@ -678,7 +683,7 @@ fn in_use_cwd(roots: &[PathBuf], procs: &Processes) -> GuardResult {
             status: GuardStatus::Pass,
             detail: format!(
                 "no process has its working directory in it{}",
-                unread_note(procs)
+                unread_path_note(procs)
             ),
         }
     } else {
@@ -825,10 +830,11 @@ fn in_use_open<'a>(
         .filter(|p| p.open.iter().any(|o| within(o)))
         .collect();
     if hits.is_empty() {
-        let mut detail = format!("no process has a file in it open{}", unread_note(procs));
-        if !roots.snap_mounts.is_empty()
-            && (procs.unreadable > 0 || procs.procs.iter().any(|p| p.root.is_none()))
-        {
+        let mut detail = format!(
+            "no process has a file in it open{}",
+            unread_path_note(procs)
+        );
+        if !roots.snap_mounts.is_empty() && procs.procs.iter().any(|p| p.root.is_none()) {
             detail.push_str("; some process roots could not be checked");
         }
         if mounts_incomplete {

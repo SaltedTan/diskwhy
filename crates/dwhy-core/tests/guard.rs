@@ -793,7 +793,8 @@ fn injected_processes_are_used() {
     let c = get(&g, "in-use-cwd");
     assert_eq!(c.status, GuardStatus::Pass);
     assert!(
-        c.detail.contains("2 live processes could not be checked"),
+        c.detail
+            .contains("incomplete process path checks (2 skipped)"),
         "{}",
         c.detail
     );

@@ -474,14 +474,19 @@ fn disabled_base_mount_identity_guards_follow_the_listed_snap_type() {
             (Some((m.dev() ^ 1, m.ino())), 0, false),
             (Some((m.dev(), m.ino() ^ 1)), 0, false),
             (app_root, 0, false),
-            (app_root, 1, true),
+            (app_root, 1, false),
         ] {
             let idle = check(&processes(root, unreadable));
             assert_eq!(idle.tier, Tier::Review, "{kind} {root:?}");
+            let guard = open_guard(idle);
             assert_eq!(
-                open_guard(idle)
+                guard
                     .detail
-                    .contains("process roots could not be checked"),
+                    .contains("incomplete process path checks (1 skipped)"),
+                unreadable > 0
+            );
+            assert_eq!(
+                guard.detail.contains("process roots could not be checked"),
                 is_base && incomplete
             );
         }
@@ -566,8 +571,16 @@ fn disabled_base_mount_identity_guards_follow_the_listed_snap_type() {
         };
         fs::write(pid_dir.join("comm"), "firefox\n").unwrap();
         write_stat("S", 1);
+        fs::create_dir(pid_dir.join("fd")).unwrap();
+        symlink(snaps(&b).join("core22_1612.snap"), pid_dir.join("fd/9")).unwrap();
+        fs::write(
+            pid_dir.join("maps"),
+            format!("1000-2000 r--p 00000000 07:01 1 /{mount_dir}/core22/1612/lib.so\n"),
+        )
+        .unwrap();
         let mounts_only = Processes::read_from(&proc_dir);
         assert_eq!(mounts_only.unreadable, 1);
+        assert!(mounts_only.procs[0].open.is_empty());
         let guard = open_guard(check(&mounts_only));
         if is_base {
             assert_eq!(guard.status, GuardStatus::Block, "{kind} {guard:?}");
