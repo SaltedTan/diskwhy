@@ -390,6 +390,70 @@ fn local_revisions_and_instance_names() {
 }
 
 #[test]
+fn a_disabled_base_still_serving_as_a_process_root_blocks() {
+    for (kind, mount_dir) in [("base", "snap"), ("os", "var/lib/snapd/snap")] {
+        let (_t, b) = base();
+        let body = serde_json::json!({"type":"sync","status-code":200,"result":[
+            {"name":"core22","revision":"1612","status":"installed","type":kind},
+            {"name":"core22","revision":"1663","status":"active","type":kind}
+        ]});
+        write(&snaps(&b).join("core22_1612.snap"), 2 * MIB, 3);
+        let mount = b.join(mount_dir).join("core22/1612");
+        fs::create_dir_all(&mount).unwrap();
+        let det =
+            SnapRevisions::with_listing(snapd_root(&b), Ok(serde_json::to_vec(&body).unwrap()));
+        let tree = scan_tree(&b);
+        let cx = root_ctx();
+        let found = det.detect(&tree, &cx).unwrap();
+        let check = |root| {
+            let mut findings = found.clone();
+            let procs = Processes {
+                procs: vec![Proc {
+                    pid: 4242,
+                    name: "firefox".into(),
+                    root,
+                    cwd: Some("/".into()),
+                    open: vec!["/usr/lib/libc.so.6".into()],
+                }],
+                unreadable: 0,
+            };
+            dwhy_core::guard::check(&mut findings, &tree, &cx, &procs);
+            findings.remove(0)
+        };
+        let host = fs::metadata("/").unwrap();
+        let m = fs::metadata(&mount).unwrap();
+        for root in [
+            None,
+            Some((host.dev(), host.ino())),
+            Some((m.dev() ^ 1, m.ino())),
+            Some((m.dev(), m.ino() ^ 1)),
+        ] {
+            assert_eq!(check(root).tier, Tier::Review, "{kind} {root:?}");
+        }
+        let busy = check(Some((m.dev(), m.ino())));
+        assert_eq!(busy.tier, Tier::Blocked, "{kind}");
+        let g = busy
+            .guards
+            .iter()
+            .find(|g| g.name == "in-use-open")
+            .unwrap();
+        assert_eq!(g.status, GuardStatus::Block);
+        assert!(
+            g.detail.contains("firefox (pid 4242)") && g.detail.contains("root"),
+            "{}",
+            g.detail
+        );
+
+        if !running_as_root() {
+            let parent = mount.parent().unwrap();
+            let _restore = Chmod(parent.to_owned(), fs::metadata(parent).unwrap().mode());
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o000)).unwrap();
+            assert_eq!(check(None).tier, Tier::Blocked);
+        }
+    }
+}
+
+#[test]
 fn a_parallel_instance_running_from_its_disabled_revision_blocks() {
     let (_t, b) = base();
     let dir = snaps(&b);
@@ -421,6 +485,7 @@ fn a_parallel_instance_running_from_its_disabled_revision_blocks() {
             &cx,
             &Processes {
                 procs: vec![Proc {
+                    root: None,
                     pid: 4545,
                     name: "firefox".into(),
                     cwd: Some(PathBuf::from("/")),
@@ -792,6 +857,7 @@ fn plan_and_apply_remove_one_revision_and_skip_it_once_reverted() {
     // A process with the .snap file open: blocked.
     let busy = Processes {
         procs: vec![Proc {
+            root: None,
             pid: 4242,
             name: "unsquashfs".into(),
             cwd: Some(PathBuf::from("/")),
@@ -821,6 +887,7 @@ fn plan_and_apply_remove_one_revision_and_skip_it_once_reverted() {
     ] {
         let running = Processes {
             procs: vec![Proc {
+                root: None,
                 pid: 4343,
                 name: "firefox".into(),
                 cwd: Some(PathBuf::from(cwd)),
@@ -843,6 +910,7 @@ fn plan_and_apply_remove_one_revision_and_skip_it_once_reverted() {
     // prefix, do not block the disabled one.
     let other = Processes {
         procs: vec![Proc {
+            root: None,
             pid: 4444,
             name: "firefox".into(),
             cwd: Some(PathBuf::from("/var/snap/firefox/9137")),

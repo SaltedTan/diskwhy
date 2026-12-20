@@ -275,6 +275,7 @@ fn guard_blocked_finding_moves_to_blocked() {
     let busy = dir(&b.join("cache"));
     let procs = Processes {
         procs: vec![Proc {
+            root: None,
             pid: 4242,
             name: "uv".into(),
             cwd: Some(busy.join("sub")),
@@ -302,6 +303,7 @@ fn only_a_named_blocked_finding_counts_as_selected_blocked() {
     let busy = dir(&b.join("cache"));
     let procs = Processes {
         procs: vec![Proc {
+            root: None,
             pid: 4242,
             name: "uv".into(),
             cwd: Some(busy.clone()),
@@ -1317,6 +1319,7 @@ fn free_skips_guard_blocked_and_advice_only_findings() {
     let busy = dir(&b.join("busy"));
     let procs = Processes {
         procs: vec![Proc {
+            root: None,
             pid: 4242,
             name: "uv".into(),
             cwd: Some(busy.clone()),

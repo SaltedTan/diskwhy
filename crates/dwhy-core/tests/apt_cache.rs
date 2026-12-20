@@ -581,6 +581,7 @@ fn plan_blocks_while_apt_holds_the_lock_and_apply_runs_the_pinned_clean() {
     // apt holding archives/lock open: blocked.
     let busy = Processes {
         procs: vec![Proc {
+            root: None,
             pid: 4242,
             name: "apt-get".into(),
             cwd: Some(PathBuf::from("/")),

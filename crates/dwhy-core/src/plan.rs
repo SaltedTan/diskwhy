@@ -652,7 +652,7 @@ pub(crate) fn removal_path_absent(path: &Path) -> bool {
     matches!(stat_nofollow(path), Err(Errno::NOENT))
 }
 
-fn stat_nofollow(path: &Path) -> Result<Stat, Errno> {
+pub(crate) fn stat_nofollow(path: &Path) -> Result<Stat, Errno> {
     let mut parts = path.components().peekable();
     if parts.next() != Some(Component::RootDir) {
         return Err(Errno::INVAL);

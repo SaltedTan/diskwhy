@@ -2669,6 +2669,7 @@ fn a_guard_blocks_a_marked_finding_in_the_plan() {
     press(&mut app, &[KeyCode::Char('p')]);
     let procs = Processes {
         procs: vec![Proc {
+            root: None,
             pid: 4242,
             name: "cargo".into(),
             cwd: Some(root.join("lib/target/debug")),

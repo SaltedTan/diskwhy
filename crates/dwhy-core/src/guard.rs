@@ -5,7 +5,7 @@
 //!
 //! - `in-use-cwd`: a process has its working directory inside it.
 //! - `in-use-open`: a process has a file inside it open, mapped, or as its
-//!   executable.
+//!   executable, or uses a snap revision as its filesystem root.
 //! - `git-dirty`: a git worktree inside it (or the finding itself) has
 //!   uncommitted changes, untracked files included.
 //! - `git-unpublished`: removing it would lose commits. For a repository
@@ -69,8 +69,8 @@
 //! process guards block while a process has its working directory or an
 //! open or mapped file in the `.snap` file, the revision's mount or its
 //! `/var/snap/<name>/<rev>` data directory (for a parallel instance, also
-//! those paths without the instance key). Apps running on a disabled base
-//! revision are not seen: it is their namespace's root. Git guards do not
+//! those paths without the instance key). A process rooted at a disabled
+//! base revision also blocks its removal. Git guards do not
 //! apply to `old-kernels` (`apt-get remove --purge` removes only the
 //! packages' files); the process guards do, on the modules directory and
 //! the version's `/usr/src/linux-headers-*` and `linux-tools` directories,
@@ -93,6 +93,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::detect::DetectContext;
@@ -104,12 +105,14 @@ use crate::tree::{Markers, ScanTree};
 /// Most processes or repositories named in one guard's detail.
 const MAX_NAMED: usize = 3;
 
-/// One running process: what it has its cwd in and what it has open.
+/// One running process, its root, working directory and open files.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Proc {
     pub pid: u32,
     /// Command name (`/proc/<pid>/comm`).
     pub name: String,
+    /// Device and inode of the process's filesystem root, when accessible.
+    pub root: Option<(u64, u64)>,
     pub cwd: Option<PathBuf>,
     /// Executable, open files and mapped files.
     pub open: Vec<PathBuf>,
@@ -141,7 +144,12 @@ impl Processes {
             let dir = e.path();
             let cwd = read_link(&dir.join("cwd"));
             let exe = read_link(&dir.join("exe"));
-            if cwd.is_none() && exe.is_none() {
+            // Follow this procfs magic link: readlink can report "/" for
+            // different roots. Permission failures leave other evidence intact.
+            let root = std::fs::metadata(dir.join("root"))
+                .ok()
+                .map(|m| (m.dev(), m.ino()));
+            if cwd.is_none() && exe.is_none() && root.is_none() {
                 // Gone, a kernel thread (empty cmdline), or another user's
                 // process.
                 let kernel = std::fs::read(dir.join("cmdline")).is_ok_and(|c| c.is_empty());
@@ -176,6 +184,7 @@ impl Processes {
             out.procs.push(Proc {
                 pid,
                 name,
+                root,
                 cwd,
                 open,
             });
@@ -333,7 +342,7 @@ pub fn check(findings: &mut [Finding], tree: &ScanTree, ctx: &DetectContext, pro
             let root = PathBuf::from(&f.path);
             if process_guarded(f) {
                 let roots = process_roots(f, &root);
-                results.push(in_use_cwd(&roots, procs));
+                results.push(in_use_cwd(&roots.paths, procs));
                 results.push(in_use_open(&roots, procs));
             }
             if let Some(detail) = root_change {
@@ -398,13 +407,18 @@ fn process_guarded(f: &Finding) -> bool {
     f.detector != "journald"
 }
 
+#[derive(Default)]
+struct ProcessRoots {
+    paths: Vec<PathBuf>,
+    snap_mounts: Vec<PathBuf>,
+}
+
 /// Where `in-use-cwd` and `in-use-open` look: the finding's root, and for
 /// `snap-revisions` also the revision's mount (`/snap/<name>/<rev>`, or
 /// `/var/lib/snapd/snap/<name>/<rev>` where snapd mounts there) and its
 /// system data directory (`/var/snap/<name>/<rev>`). The kernel's loop
-/// device holds the `.snap` file, not a process, so an app still running
-/// from a disabled revision shows up only through paths under its mount,
-/// and `snap remove --revision` deletes the data directory under it. For
+/// device holds the `.snap` file while an app runs from its mount, and
+/// `snap remove --revision` deletes the data directory under it. For
 /// a parallel instance (`<name>_<key>`) the same paths without the key
 /// are checked too: inside the instance's mount namespace snap-confine
 /// maps its directories onto `/snap/<name>` and `/var/snap/<name>`, which
@@ -412,17 +426,19 @@ fn process_guarded(f: &Finding) -> bool {
 /// action's argv (`snap remove --revision=<rev> <name>`), which the
 /// detector built from names it validated.
 ///
-/// A disabled `base` or `os` revision that apps started before a refresh
-/// still run on is not seen: snap-confine makes the base's mount the root
-/// of their namespace, so their paths carry no `/snap/<base>/<rev>`
-/// prefix.
+/// snap-confine makes a `base` or `os` revision the app's root. Its
+/// paths have no `/snap/<base>/<rev>` prefix, so keep the host mounts
+/// for comparison with the process root by device and inode.
 ///
 /// For `old-kernels`, also the version's `/usr/src/linux-headers-*` and
 /// `linux-tools` directories ([`crate::detectors::old_kernel_process_roots`]).
-fn process_roots(f: &Finding, root: &Path) -> Vec<PathBuf> {
-    let mut roots = vec![root.to_path_buf()];
+fn process_roots(f: &Finding, root: &Path) -> ProcessRoots {
+    let mut roots = ProcessRoots::default();
+    roots.paths.push(root.to_path_buf());
     if f.detector == "old-kernels" {
-        roots.extend(crate::detectors::old_kernel_process_roots(f));
+        roots
+            .paths
+            .extend(crate::detectors::old_kernel_process_roots(f));
         return roots;
     }
     if f.detector != "snap-revisions" {
@@ -438,10 +454,24 @@ fn process_roots(f: &Finding, root: &Path) -> Vec<PathBuf> {
         && safe(name)
     {
         let names = std::iter::once(name.as_str()).chain(name.split_once('_').map(|(n, _)| n));
+        let mounts = ["/snap", "/var/lib/snapd/snap"];
         for n in names {
-            for base in ["/snap", "/var/lib/snapd/snap", "/var/snap"] {
-                roots.push(Path::new(base).join(n).join(rev));
+            for base in mounts.into_iter().chain(["/var/snap"]) {
+                roots.paths.push(Path::new(base).join(n).join(rev));
             }
+        }
+        // Only the actual instance has a host mount. Its namespace alias
+        // can name a different snap on the host.
+        if let Some(prefix) = root
+            .parent()
+            .and_then(Path::to_str)
+            .and_then(|p| p.strip_suffix("/var/lib/snapd/snaps"))
+        {
+            roots.snap_mounts.extend(mounts.map(|base| {
+                PathBuf::from(format!("{prefix}{base}"))
+                    .join(name)
+                    .join(rev)
+            }));
         }
     }
     roots
@@ -598,18 +628,55 @@ fn in_use_cwd(roots: &[PathBuf], procs: &Processes) -> GuardResult {
     }
 }
 
-fn in_use_open(roots: &[PathBuf], procs: &Processes) -> GuardResult {
-    let within = |o: &Path| roots.iter().any(|r| o.starts_with(r));
+fn in_use_open(roots: &ProcessRoots, procs: &Processes) -> GuardResult {
+    use rustix::{fs::FileType, io::Errno};
+
+    for mount in &roots.snap_mounts {
+        let st = match plan::stat_nofollow(mount) {
+            Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::Directory => st,
+            // Only one layout need exist. /snap can itself be a symlink
+            // to the other location, which we check separately.
+            Ok(_) | Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => continue,
+            Err(e) => {
+                return GuardResult {
+                    name: "in-use-open".into(),
+                    status: GuardStatus::Block,
+                    detail: format!("cannot check snap mount {}: {e}", mount.display()),
+                };
+            }
+        };
+        let hits: Vec<_> = procs
+            .procs
+            .iter()
+            .filter(|p| p.root == Some((st.st_dev, st.st_ino)))
+            .collect();
+        if !hits.is_empty() {
+            return GuardResult {
+                name: "in-use-open".into(),
+                status: GuardStatus::Block,
+                detail: format!(
+                    "{} is the filesystem root of {}",
+                    mount.display(),
+                    named(&hits)
+                ),
+            };
+        }
+    }
+    let within = |o: &Path| roots.paths.iter().any(|r| o.starts_with(r));
     let hits: Vec<&Proc> = procs
         .procs
         .iter()
         .filter(|p| p.open.iter().any(|o| within(o)))
         .collect();
     if hits.is_empty() {
+        let mut detail = format!("no process has a file in it open{}", unread_note(procs));
+        if !roots.snap_mounts.is_empty() && procs.procs.iter().any(|p| p.root.is_none()) {
+            detail.push_str("; some process roots could not be checked");
+        }
         GuardResult {
             name: "in-use-open".into(),
             status: GuardStatus::Pass,
-            detail: format!("no process has a file in it open{}", unread_note(procs)),
+            detail,
         }
     } else {
         let example = hits[0]

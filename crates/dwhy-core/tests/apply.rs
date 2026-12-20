@@ -873,6 +873,7 @@ fn guards_run_again_at_apply() {
     let plan = make_plan(&b, found.clone());
     let procs = Processes {
         procs: vec![Proc {
+            root: None,
             pid: 777,
             name: "pip".into(),
             cwd: Some(b.join("cache")),
