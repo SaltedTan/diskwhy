@@ -428,7 +428,17 @@ fn a_disabled_base_still_serving_as_a_process_root_blocks() {
             Some((m.dev() ^ 1, m.ino())),
             Some((m.dev(), m.ino() ^ 1)),
         ] {
-            assert_eq!(check(root).tier, Tier::Review, "{kind} {root:?}");
+            let idle = check(root);
+            assert_eq!(idle.tier, Tier::Review, "{kind} {root:?}");
+            let g = idle
+                .guards
+                .iter()
+                .find(|g| g.name == "in-use-open")
+                .unwrap();
+            assert_eq!(
+                g.detail.contains("process roots could not be checked"),
+                root.is_none()
+            );
         }
         let busy = check(Some((m.dev(), m.ino())));
         assert_eq!(busy.tier, Tier::Blocked, "{kind}");

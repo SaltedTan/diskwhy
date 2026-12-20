@@ -93,7 +93,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::detect::DetectContext;
@@ -144,11 +143,7 @@ impl Processes {
             let dir = e.path();
             let cwd = read_link(&dir.join("cwd"));
             let exe = read_link(&dir.join("exe"));
-            // Follow this procfs magic link: readlink can report "/" for
-            // different roots. Permission failures leave other evidence intact.
-            let root = std::fs::metadata(dir.join("root"))
-                .ok()
-                .map(|m| (m.dev(), m.ino()));
+            let root = process_root(&dir.join("root"));
             if cwd.is_none() && exe.is_none() && root.is_none() {
                 // Gone, a kernel thread (empty cmdline), or another user's
                 // process.
@@ -191,6 +186,21 @@ impl Processes {
         }
         out.procs.sort_by_key(|p| p.pid);
         out
+    }
+}
+
+/// Follow the procfs magic link since readlink can report "/" for different
+/// roots. Ask for cached attributes to avoid forcing a remote filesystem
+/// to refresh them. Permission failures leave the path checks intact.
+fn process_root(path: &Path) -> Option<(u64, u64)> {
+    use rustix::fs::{self, AtFlags, StatxFlags};
+
+    match fs::statx(fs::CWD, path, AtFlags::STATX_DONT_SYNC, StatxFlags::INO) {
+        Ok(st) if st.stx_mask & StatxFlags::INO.bits() != 0 => {
+            Some((fs::makedev(st.stx_dev_major, st.stx_dev_minor), st.stx_ino))
+        }
+        Err(rustix::io::Errno::NOSYS) => fs::stat(path).ok().map(|st| (st.st_dev, st.st_ino)),
+        _ => None,
     }
 }
 
