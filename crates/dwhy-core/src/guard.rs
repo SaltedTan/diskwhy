@@ -5,7 +5,8 @@
 //!
 //! - `in-use-cwd`: a process has its working directory inside it.
 //! - `in-use-open`: a process has a file inside it open, mapped, or as its
-//!   executable, or uses a snap base revision as its root or a runtime mount.
+//!   executable. For snap-specific checks, see the Snap revisions decision
+//!   in `docs/DESIGN.md`.
 //! - `git-dirty`: a git worktree inside it (or the finding itself) has
 //!   uncommitted changes, untracked files included.
 //! - `git-unpublished`: removing it would lose commits. For a repository
@@ -64,14 +65,8 @@
 //! journals open, and the vacuum removes only closed archived files. Git
 //! guards do not apply to `apt-cache` either (`apt-get clean` removes only
 //! apt's cache files), but process guards do: `apt` and `dpkg` hold
-//! `archives/lock` open while they work. Likewise for `snap-revisions`:
-//! `snap remove --revision` removes only snapd's own files, and the
-//! process guards block while a process has its working directory or an
-//! open or mapped file in the `.snap` file, the revision's mount or its
-//! `/var/snap/<name>/<rev>` data directory (for a parallel instance, also
-//! those paths without the instance key). A process using a disabled
-//! base or os revision as its root or a runtime mount also blocks removal. Git
-//! guards do not apply to `old-kernels` (`apt-get remove --purge` removes only the
+//! `archives/lock` open while they work. Git guards do not apply to
+//! `snap-revisions` or `old-kernels` (`apt-get remove --purge` removes only the
 //! packages' files); the process guards do, on the modules directory and
 //! the version's `/usr/src/linux-headers-*` and `linux-tools` directories,
 //! so a DKMS build or a `perf` running from them blocks.
@@ -86,10 +81,7 @@
 //! the scan that changed (but is not gone) may use any git directory, so a
 //! finding that holds one cannot be cleared by `git-linked-worktrees`.
 //!
-//! Processes are read from `/proc`; other users' processes cannot be read
-//! without root, which the pass detail says. A guard that cannot check (git
-//! missing or failing, Docker unreachable) blocks. A blocking guard moves
-//! the finding to the `blocked` tier.
+//! A blocking guard moves the finding to the `blocked` tier.
 
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
