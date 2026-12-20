@@ -517,7 +517,7 @@ fn plan_and_apply_ignore_journald_holding_the_active_journal() {
             open: vec![active.clone()],
         }],
         unreadable: 0,
-        proc_dir: None,
+        ..Processes::default()
     };
 
     let tree = scan_tree(&b);

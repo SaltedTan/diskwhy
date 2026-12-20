@@ -1010,7 +1010,7 @@ fn idle() -> Processes {
     Processes {
         procs: vec![],
         unreadable: 0,
-        proc_dir: None,
+        ..Processes::default()
     }
 }
 
@@ -1044,7 +1044,7 @@ fn plan_blocks_what_the_guards_block() {
             open: vec![],
         }],
         unreadable: 0,
-        proc_dir: None,
+        ..Processes::default()
     };
     let plan = select(&fx, 9, &busy);
     assert!(plan.items.is_empty(), "{plan:?}");
@@ -1064,7 +1064,7 @@ fn plan_blocks_what_the_guards_block() {
             open: vec![fx.modules(12).join("kernel/fs/big.ko")],
         }],
         unreadable: 0,
-        proc_dir: None,
+        ..Processes::default()
     };
     assert_eq!(select(&fx, 9, &other).items.len(), 1);
 
@@ -1081,7 +1081,7 @@ fn plan_blocks_what_the_guards_block() {
             open: vec![],
         }],
         unreadable: 0,
-        proc_dir: None,
+        ..Processes::default()
     };
     let plan = select(&fx, 9, &dkms);
     assert!(plan.items.is_empty(), "{plan:?}");
@@ -1105,7 +1105,7 @@ fn plan_blocks_what_the_guards_block() {
                 open: vec![fx.root.join(&tool)],
             }],
             unreadable: 0,
-            proc_dir: None,
+            ..Processes::default()
         };
         assert!(select(&fx, 9, &perf).items.is_empty(), "{tool}");
     }
@@ -1123,7 +1123,7 @@ fn plan_blocks_what_the_guards_block() {
             ],
         }],
         unreadable: 0,
-        proc_dir: None,
+        ..Processes::default()
     };
     assert_eq!(select(&fx, 9, &elsewhere).items.len(), 1);
 }

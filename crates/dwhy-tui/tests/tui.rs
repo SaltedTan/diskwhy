@@ -2677,7 +2677,7 @@ fn a_guard_blocks_a_marked_finding_in_the_plan() {
             open: Vec::new(),
         }],
         unreadable: 0,
-        proc_dir: None,
+        ..Processes::default()
     };
     run_build(&mut app, &procs);
     let p = plan_of(&app);

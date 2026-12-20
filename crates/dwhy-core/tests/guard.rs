@@ -786,7 +786,7 @@ fn injected_processes_are_used() {
             open: vec![target.join("f")],
         }],
         unreadable: 2,
-        proc_dir: None,
+        ..Processes::default()
     };
     let (_, g) = guards_with(&b, &target, &ctx(), &procs);
     assert!(get(&g, "in-use-open").detail.contains("python3 (pid 7)"));

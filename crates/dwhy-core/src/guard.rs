@@ -134,6 +134,7 @@ pub struct Processes {
     /// Live processes whose path checks were skipped.
     pub unreadable: usize,
     pub proc_dir: Option<PathBuf>,
+    pub enumeration_incomplete: bool,
 }
 
 impl Processes {
@@ -149,9 +150,14 @@ impl Processes {
             ..Processes::default()
         };
         let Ok(rd) = std::fs::read_dir(proc_dir) else {
+            out.enumeration_incomplete = true;
             return out;
         };
-        for e in rd.flatten() {
+        for entry in rd {
+            let Ok(e) = entry else {
+                out.enumeration_incomplete = true;
+                continue;
+            };
             let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
                 continue;
             };
@@ -834,8 +840,13 @@ fn in_use_open<'a>(
             "no process has a file in it open{}",
             unread_path_note(procs)
         );
-        if !roots.snap_mounts.is_empty() && procs.procs.iter().any(|p| p.root.is_none()) {
-            detail.push_str("; some process roots could not be checked");
+        if !roots.snap_mounts.is_empty() {
+            if procs.enumeration_incomplete {
+                detail.push_str("; process enumeration incomplete");
+            }
+            if procs.procs.iter().any(|p| p.root.is_none()) {
+                detail.push_str("; some process roots could not be checked");
+            }
         }
         if mounts_incomplete {
             detail.push_str("; some process mounts could not be checked");

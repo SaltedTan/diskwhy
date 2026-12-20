@@ -450,6 +450,7 @@ fn disabled_base_mount_identity_guards_follow_the_listed_snap_type() {
             }],
             unreadable,
             proc_dir: Some(proc_dir.clone()),
+            ..Processes::default()
         };
         let check = |procs: &Processes| {
             let mut findings = found.clone();
@@ -462,6 +463,17 @@ fn disabled_base_mount_identity_guards_follow_the_listed_snap_type() {
                 .find(|g| g.name == "in-use-open")
                 .unwrap()
         };
+        let empty_proc = b.join("empty-proc");
+        fs::create_dir(&empty_proc).unwrap();
+        for (dir, incomplete) in [(empty_proc, false), (b.join("unavailable-proc"), is_base)] {
+            let guard = open_guard(check(&Processes::read_from(&dir)));
+            assert_eq!(guard.status, GuardStatus::Pass, "{kind} {guard:?}");
+            assert_eq!(
+                guard.detail.contains("process enumeration incomplete"),
+                incomplete,
+                "{kind} {guard:?}"
+            );
+        }
         let identity = |path: &Path| {
             let st = fs::metadata(path).unwrap();
             (st.dev(), st.ino())
@@ -722,7 +734,7 @@ fn a_parallel_instance_running_from_its_disabled_revision_blocks() {
                     open: vec![PathBuf::from(open)],
                 }],
                 unreadable: 0,
-                proc_dir: None,
+                ..Processes::default()
             },
             "host".into(),
             PlanScan {
@@ -1095,7 +1107,7 @@ fn plan_and_apply_remove_one_revision_and_skip_it_once_reverted() {
             open: vec![file.clone()],
         }],
         unreadable: 0,
-        proc_dir: None,
+        ..Processes::default()
     };
     let plan = plan_with(&busy);
     assert!(plan.items.is_empty(), "{plan:?}");
@@ -1126,7 +1138,7 @@ fn plan_and_apply_remove_one_revision_and_skip_it_once_reverted() {
                 open: vec![PathBuf::from(open)],
             }],
             unreadable: 0,
-            proc_dir: None,
+            ..Processes::default()
         };
         let plan = plan_with(&running);
         assert!(plan.items.is_empty(), "{cwd} {open}: {plan:?}");
@@ -1154,14 +1166,14 @@ fn plan_and_apply_remove_one_revision_and_skip_it_once_reverted() {
             ],
         }],
         unreadable: 0,
-        proc_dir: None,
+        ..Processes::default()
     };
     assert_eq!(plan_with(&other).items.len(), 1);
 
     let idle = Processes {
         procs: vec![],
         unreadable: 0,
-        proc_dir: None,
+        ..Processes::default()
     };
     let plan = plan_with(&idle);
     assert_eq!(plan.items.len(), 1, "{plan:?}");

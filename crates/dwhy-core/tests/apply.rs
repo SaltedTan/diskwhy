@@ -881,7 +881,7 @@ fn guards_run_again_at_apply() {
             open: vec![],
         }],
         unreadable: 0,
-        proc_dir: None,
+        ..Processes::default()
     };
     let checks = apply::evaluate(
         &plan,
