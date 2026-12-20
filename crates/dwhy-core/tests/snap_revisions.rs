@@ -391,6 +391,7 @@ fn local_revisions_and_instance_names() {
 
 #[test]
 fn disabled_base_mount_identity_guards_follow_the_listed_snap_type() {
+    let pid = 42_000_000_u32;
     for (kind, mount_dir) in [
         ("base", "snap"),
         ("os", "var/lib/snapd/snap"),
@@ -409,7 +410,7 @@ fn disabled_base_mount_identity_guards_follow_the_listed_snap_type() {
         let tmpfs = b.join("app-root");
         fs::create_dir(&tmpfs).unwrap();
         let proc_dir = b.join("proc");
-        let pid_dir = proc_dir.join("4242");
+        let pid_dir = proc_dir.join(pid.to_string());
         fs::create_dir_all(&pid_dir).unwrap();
         fs::create_dir_all(proc_dir.join("self")).unwrap();
         let mountinfo = pid_dir.join("mountinfo");
@@ -427,7 +428,9 @@ fn disabled_base_mount_identity_guards_follow_the_listed_snap_type() {
             "30 1 {major}:{other_minor} / / rw - tmpfs tmpfs rw\n\
              31 30 {major}:{minor} / /snap/core22/1612 ro - squashfs /dev/loop1 ro\n\
              32 30 {major}:{minor} / /var/lib/snapd/snap/core22/1612 ro - squashfs /dev/loop1 ro\n\
-             33 30 {major}:{minor} / /var/lib/snapd/hostfs/snap/core22/1612 ro - squashfs /dev/loop1 ro\n"
+             33 30 {major}:{minor} / /var/lib/snapd/hostfs/snap/core22/1612 ro - squashfs /dev/loop1 ro\n\
+             36 30 {major}:{minor} / /host/snap/core22/1612 ro - squashfs /dev/loop1 ro\n\
+             37 30 {major}:{minor} / /host/var/lib/snapd/snap/core22/1612 ro - squashfs /dev/loop1 ro\n"
         );
         let current_usr =
             format!("34 30 {major}:{other_minor} /usr /usr ro - squashfs /dev/loop2 ro\n");
@@ -439,7 +442,7 @@ fn disabled_base_mount_identity_guards_follow_the_listed_snap_type() {
         let found = det.detect(&tree, &cx).unwrap();
         let processes = |root, unreadable| Processes {
             procs: vec![Proc {
-                pid: 4242,
+                pid,
                 name: "firefox".into(),
                 root,
                 cwd: Some("/".into()),
@@ -484,6 +487,9 @@ fn disabled_base_mount_identity_guards_follow_the_listed_snap_type() {
         }
         let bound_usr = processes(app_root, 0);
         let direct_usr = format!("34 30 {major}:{minor} /usr /usr ro - squashfs /dev/loop1 ro\n");
+        let bound_file = format!(
+            "34 30 {major}:{minor} /usr/lib/libc.so.6 /usr/lib/libc.so.6 ro - squashfs /dev/loop1 ro\n"
+        );
         let writable_mimic = format!(
             "34 30 0:254 / /usr rw - tmpfs tmpfs rw\n\
              35 34 {major}:{minor} /usr/lib /usr/lib ro - squashfs /dev/loop1 ro\n"
@@ -495,6 +501,7 @@ fn disabled_base_mount_identity_guards_follow_the_listed_snap_type() {
                 "filesystem root",
             ),
             (bound_usr.clone(), direct_usr.as_str(), "runtime mounts"),
+            (bound_usr.clone(), bound_file.as_str(), "runtime mounts"),
             (bound_usr.clone(), writable_mimic.as_str(), "runtime mounts"),
         ] {
             fs::write(&mountinfo, format!("{global_mounts}{mounts}")).unwrap();
@@ -502,7 +509,8 @@ fn disabled_base_mount_identity_guards_follow_the_listed_snap_type() {
             if is_base {
                 assert_eq!(guard.status, GuardStatus::Block, "{kind} {guard:?}");
                 assert!(
-                    guard.detail.contains("firefox (pid 4242)") && guard.detail.contains(expected)
+                    guard.detail.contains(&format!("firefox (pid {pid})"))
+                        && guard.detail.contains(expected)
                 );
             } else {
                 assert_eq!(guard.status, GuardStatus::Pass, "{kind} {guard:?}");
@@ -528,6 +536,27 @@ fn disabled_base_mount_identity_guards_follow_the_listed_snap_type() {
             "{kind}"
         );
 
+        let write_stat = |state, threads| {
+            fs::write(
+                pid_dir.join("stat"),
+                format!(
+                    "{pid} (firefox) {state} 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 {threads} 0 400\n"
+                ),
+            )
+            .unwrap();
+        };
+        fs::write(pid_dir.join("comm"), "firefox\n").unwrap();
+        write_stat("S", 1);
+        let mounts_only = Processes::read_from(&proc_dir);
+        assert_eq!(mounts_only.unreadable, 1);
+        let guard = open_guard(check(&mounts_only));
+        if is_base {
+            assert_eq!(guard.status, GuardStatus::Block, "{kind} {guard:?}");
+            assert!(guard.detail.contains("runtime mounts"));
+        } else {
+            assert_eq!(guard.status, GuardStatus::Pass, "{kind} {guard:?}");
+        }
+
         if is_base {
             let id = found[0].id.clone();
             let selection = Selection {
@@ -552,7 +581,7 @@ fn disabled_base_mount_identity_guards_follow_the_listed_snap_type() {
                 )
                 .unwrap()
             };
-            assert_eq!(plan_with(&bound_usr).blocked.len(), 1);
+            assert_eq!(plan_with(&mounts_only).blocked.len(), 1);
             let plan = plan_with(&Processes::default());
             let plan = serde_json::from_slice(&serde_json::to_vec(&plan).unwrap()).unwrap();
             let policy = Policy {
@@ -569,7 +598,7 @@ fn disabled_base_mount_identity_guards_follow_the_listed_snap_type() {
                 &policy,
             );
             assert!(idle[0].ready(), "{:?}", idle[0].item);
-            let checks = apply::evaluate(&plan, fresh, &tree, &cx, &bound_usr, &policy);
+            let checks = apply::evaluate(&plan, fresh, &tree, &cx, &mounts_only, &policy);
             assert_eq!(
                 checks[0].item.outcome,
                 ApplyOutcome::Skipped,
@@ -589,11 +618,7 @@ fn disabled_base_mount_identity_guards_follow_the_listed_snap_type() {
         fs::remove_file(pid_dir.join("root")).unwrap();
         fs::remove_file(&mountinfo).unwrap();
         for threads in [2, 1] {
-            fs::write(
-                pid_dir.join("stat"),
-                format!("4242 (firefox) Z 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 {threads} 0 400\n"),
-            )
-            .unwrap();
+            write_stat("Z", threads);
             let guard = open_guard(check(&sampled));
             assert_eq!(guard.status, GuardStatus::Pass, "{kind} {guard:?}");
             assert_eq!(

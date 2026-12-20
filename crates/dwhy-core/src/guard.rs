@@ -163,10 +163,10 @@ impl Processes {
             let exe = read_link(&dir.join("exe"));
             let root = process_root(&dir.join("root"));
             if cwd.is_none() && exe.is_none() && root.is_none() {
-                if live_userspace_process(&dir) {
-                    out.unreadable += 1;
+                if !live_userspace_process(&dir) {
+                    continue;
                 }
-                continue;
+                out.unreadable += 1;
             }
             let mut open: Vec<PathBuf> = exe.into_iter().collect();
             if let Ok(fds) = std::fs::read_dir(dir.join("fd")) {
@@ -711,7 +711,8 @@ impl<'a> SnapMountEvidence<'a> {
                 .mounts
                 .iter()
                 .filter(|m| {
-                    m.mount_point != Path::new("/")
+                    !m.is_whole_filesystem()
+                        && m.mount_point != Path::new("/")
                         && !m.mount_point.starts_with("/var/lib/snapd/hostfs")
                         && !SNAP_MOUNT_DIRS
                             .iter()
