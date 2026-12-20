@@ -69,6 +69,7 @@ fn ctx() -> DetectContext {
 fn finding(detector: &str, path: &Path, bytes: u64, tier: Tier) -> Finding {
     let path = path.to_string_lossy().into_owned();
     Finding {
+        snap_type: None,
         file_identity: None,
         id: finding_id(detector, &path),
         detector: detector.into(),
@@ -275,6 +276,7 @@ fn guard_blocked_finding_moves_to_blocked() {
     let busy = dir(&b.join("cache"));
     let procs = Processes {
         procs: vec![Proc {
+            root_usr: None,
             root: None,
             pid: 4242,
             name: "uv".into(),
@@ -303,6 +305,7 @@ fn only_a_named_blocked_finding_counts_as_selected_blocked() {
     let busy = dir(&b.join("cache"));
     let procs = Processes {
         procs: vec![Proc {
+            root_usr: None,
             root: None,
             pid: 4242,
             name: "uv".into(),
@@ -1319,6 +1322,7 @@ fn free_skips_guard_blocked_and_advice_only_findings() {
     let busy = dir(&b.join("busy"));
     let procs = Processes {
         procs: vec![Proc {
+            root_usr: None,
             root: None,
             pid: 4242,
             name: "uv".into(),

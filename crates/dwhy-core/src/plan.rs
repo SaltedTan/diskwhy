@@ -221,6 +221,7 @@ pub fn build(
             |_| false,
         );
         f.file_identity = None;
+        f.snap_type = None;
         if let Some(detail) = changed {
             add_changed_guard(&mut f.guards, detail);
             f.tier = Tier::Blocked;
@@ -893,6 +894,7 @@ mod tests {
 
     fn finding(path: &str) -> Finding {
         Finding {
+            snap_type: None,
             file_identity: None,
             id: crate::detect::finding_id("stale-tree", path),
             detector: "stale-tree".into(),

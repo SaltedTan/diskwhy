@@ -1142,6 +1142,7 @@ fn candidate(f: &Facts, dir: PathBuf, node: &TreeNode, t: &Tally) -> Candidate {
         .map(String::as_str)
         .collect();
     let finding = Finding {
+        snap_type: None,
         file_identity: None,
         id: finding_id("old-kernels", &path_s),
         detector: "old-kernels".into(),

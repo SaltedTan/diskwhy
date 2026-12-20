@@ -651,6 +651,7 @@ const BASE: &str = "2026-11-17T09:00:00Z";
 
 fn hand_finding(detector: &str, path: &str, bytes: u64, tier: Tier) -> Finding {
     Finding {
+        snap_type: None,
         file_identity: None,
         id: dwhy_core::detect::finding_id(detector, path),
         detector: detector.into(),
@@ -2669,6 +2670,7 @@ fn a_guard_blocks_a_marked_finding_in_the_plan() {
     press(&mut app, &[KeyCode::Char('p')]);
     let procs = Processes {
         procs: vec![Proc {
+            root_usr: None,
             root: None,
             pid: 4242,
             name: "cargo".into(),

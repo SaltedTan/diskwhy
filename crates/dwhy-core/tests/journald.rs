@@ -510,6 +510,7 @@ fn plan_and_apply_ignore_journald_holding_the_active_journal() {
     // systemd-journald: working directory and the active journal open.
     let procs = Processes {
         procs: vec![Proc {
+            root_usr: None,
             root: None,
             pid: 321,
             name: "systemd-journal".into(),

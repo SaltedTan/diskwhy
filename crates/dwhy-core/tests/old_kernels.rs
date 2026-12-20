@@ -1036,6 +1036,7 @@ fn plan_blocks_what_the_guards_block() {
     // A process working in the version's modules directory.
     let busy = Processes {
         procs: vec![Proc {
+            root_usr: None,
             root: None,
             pid: 4242,
             name: "modinfo".into(),
@@ -1055,6 +1056,7 @@ fn plan_blocks_what_the_guards_block() {
     // ... but not in another kernel's.
     let other = Processes {
         procs: vec![Proc {
+            root_usr: None,
             root: None,
             pid: 4242,
             name: "modinfo".into(),
@@ -1068,6 +1070,7 @@ fn plan_blocks_what_the_guards_block() {
     // A DKMS build in the version's headers.
     let dkms = Processes {
         procs: vec![Proc {
+            root_usr: None,
             root: None,
             pid: 4343,
             name: "make".into(),
@@ -1094,6 +1097,7 @@ fn plan_blocks_what_the_guards_block() {
     ] {
         let perf = Processes {
             procs: vec![Proc {
+                root_usr: None,
                 root: None,
                 pid: 4444,
                 name: "perf".into(),
@@ -1107,6 +1111,7 @@ fn plan_blocks_what_the_guards_block() {
     // ... but not another kernel's headers and tools.
     let elsewhere = Processes {
         procs: vec![Proc {
+            root_usr: None,
             root: None,
             pid: 4545,
             name: "make".into(),
