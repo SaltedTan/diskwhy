@@ -390,6 +390,312 @@ fn local_revisions_and_instance_names() {
 }
 
 #[test]
+fn disabled_base_mount_identity_guards_follow_the_listed_snap_type() {
+    let pid = 42_000_000_u32;
+    for (kind, mount_dir) in [
+        ("base", "snap"),
+        ("os", "var/lib/snapd/snap"),
+        ("app", "snap"),
+        ("snapd", "var/lib/snapd/snap"),
+    ] {
+        let is_base = matches!(kind, "base" | "os");
+        let (_t, b) = base();
+        let body = serde_json::json!({"type":"sync","status-code":200,"result":[
+            {"name":"core22","revision":"1612","status":"installed","type":kind},
+            {"name":"core22","revision":"1663","status":"active","type":kind}
+        ]});
+        write(&snaps(&b).join("core22_1612.snap"), 2 * MIB, 3);
+        let mount = b.join(mount_dir).join("core22/1612");
+        fs::create_dir_all(&mount).unwrap();
+        let tmpfs = b.join("app-root");
+        fs::create_dir(&tmpfs).unwrap();
+        let proc_dir = b.join("proc");
+        let pid_dir = proc_dir.join(pid.to_string());
+        fs::create_dir_all(&pid_dir).unwrap();
+        fs::create_dir_all(proc_dir.join("self")).unwrap();
+        let mountinfo = pid_dir.join("mountinfo");
+        let host_mountinfo = proc_dir.join("self/mountinfo");
+        let m = fs::metadata(&mount).unwrap();
+        let major = rustix::fs::major(m.dev());
+        let minor = rustix::fs::minor(m.dev());
+        let other_minor = minor ^ 1;
+        let host_revision = format!(
+            "25 1 {major}:{minor} / {} ro - squashfs /dev/loop1 ro\n",
+            mount.display()
+        );
+        fs::write(&host_mountinfo, &host_revision).unwrap();
+        let global_mounts = format!(
+            "30 1 {major}:{other_minor} / / rw - tmpfs tmpfs rw\n\
+             31 30 {major}:{minor} / /snap/core22/1612 ro - squashfs /dev/loop1 ro\n\
+             32 30 {major}:{minor} / /var/lib/snapd/snap/core22/1612 ro - squashfs /dev/loop1 ro\n\
+             33 30 {major}:{minor} / /var/lib/snapd/hostfs/snap/core22/1612 ro - squashfs /dev/loop1 ro\n\
+             36 30 {major}:{minor} / /host/snap/core22/1612 ro - squashfs /dev/loop1 ro\n\
+             37 30 {major}:{minor} / /host/var/lib/snapd/snap/core22/1612 ro - squashfs /dev/loop1 ro\n"
+        );
+        let current_usr =
+            format!("34 30 {major}:{other_minor} /usr /usr ro - squashfs /dev/loop2 ro\n");
+        fs::write(&mountinfo, format!("{global_mounts}{current_usr}")).unwrap();
+        let det =
+            SnapRevisions::with_listing(snapd_root(&b), Ok(serde_json::to_vec(&body).unwrap()));
+        let tree = scan_tree(&b);
+        let cx = root_ctx();
+        let found = det.detect(&tree, &cx).unwrap();
+        let processes = |root, unreadable| Processes {
+            procs: vec![Proc {
+                pid,
+                name: "firefox".into(),
+                root,
+                cwd: Some("/".into()),
+                open: vec!["/usr/lib/libc.so.6".into()],
+            }],
+            unreadable,
+            proc_dir: Some(proc_dir.clone()),
+            ..Processes::default()
+        };
+        let check = |procs: &Processes| {
+            let mut findings = found.clone();
+            dwhy_core::guard::check(&mut findings, &tree, &cx, procs);
+            findings.remove(0)
+        };
+        let open_guard = |f: Finding| {
+            f.guards
+                .into_iter()
+                .find(|g| g.name == "in-use-open")
+                .unwrap()
+        };
+        let empty_proc = b.join("empty-proc");
+        fs::create_dir(&empty_proc).unwrap();
+        for (dir, incomplete) in [(empty_proc, false), (b.join("unavailable-proc"), is_base)] {
+            let guard = open_guard(check(&Processes::read_from(&dir)));
+            assert_eq!(guard.status, GuardStatus::Pass, "{kind} {guard:?}");
+            assert_eq!(
+                guard.detail.contains("process enumeration incomplete"),
+                incomplete,
+                "{kind} {guard:?}"
+            );
+        }
+        let identity = |path: &Path| {
+            let st = fs::metadata(path).unwrap();
+            (st.dev(), st.ino())
+        };
+        let host = fs::metadata("/").unwrap();
+        let app_root = Some(identity(&tmpfs));
+        for (root, unreadable, incomplete) in [
+            (None, 0, true),
+            (Some((host.dev(), host.ino())), 0, false),
+            (Some((m.dev() ^ 1, m.ino())), 0, false),
+            (Some((m.dev(), m.ino() ^ 1)), 0, false),
+            (app_root, 0, false),
+            (app_root, 1, false),
+        ] {
+            let idle = check(&processes(root, unreadable));
+            assert_eq!(idle.tier, Tier::Review, "{kind} {root:?}");
+            let guard = open_guard(idle);
+            assert_eq!(
+                guard
+                    .detail
+                    .contains("incomplete process path checks (1 skipped)"),
+                unreadable > 0
+            );
+            assert_eq!(
+                guard.detail.contains("process roots could not be checked"),
+                is_base && incomplete
+            );
+        }
+        let bound_usr = processes(app_root, 0);
+        let base_root = format!("30 1 {major}:{minor} / / ro - squashfs /dev/loop1 ro\n");
+        let subtree_root = format!("30 1 {major}:{minor} /usr / ro - squashfs /dev/loop1 ro\n");
+        for (mounts, root, is_in_use) in [
+            (base_root.as_str(), None, is_base),
+            (base_root.as_str(), app_root, false),
+            (subtree_root.as_str(), None, false),
+        ] {
+            fs::write(&mountinfo, mounts).unwrap();
+            let guard = open_guard(check(&processes(root, 0)));
+            assert_eq!(
+                guard.status == GuardStatus::Block,
+                is_in_use,
+                "{kind} {guard:?}"
+            );
+            if is_in_use {
+                assert!(guard.detail.contains("filesystem root"));
+            }
+        }
+
+        let direct_usr = format!("34 30 {major}:{minor} /usr /usr ro - squashfs /dev/loop1 ro\n");
+        let bound_file = format!(
+            "34 30 {major}:{minor} /usr/lib/libc.so.6 /usr/lib/libc.so.6 ro - squashfs /dev/loop1 ro\n"
+        );
+        let writable_mimic = format!(
+            "34 30 0:254 / /usr rw - tmpfs tmpfs rw\n\
+             35 34 {major}:{minor} /usr/lib /usr/lib ro - squashfs /dev/loop1 ro\n"
+        );
+        for (running, mounts, expected) in [
+            (
+                processes(Some((m.dev(), m.ino())), 0),
+                "",
+                "filesystem root",
+            ),
+            (bound_usr.clone(), direct_usr.as_str(), "runtime mounts"),
+            (bound_usr.clone(), bound_file.as_str(), "runtime mounts"),
+            (bound_usr.clone(), writable_mimic.as_str(), "runtime mounts"),
+        ] {
+            fs::write(&mountinfo, format!("{global_mounts}{mounts}")).unwrap();
+            let guard = open_guard(check(&running));
+            if is_base {
+                assert_eq!(guard.status, GuardStatus::Block, "{kind} {guard:?}");
+                assert!(
+                    guard.detail.contains(&format!("firefox (pid {pid})"))
+                        && guard.detail.contains(expected)
+                );
+            } else {
+                assert_eq!(guard.status, GuardStatus::Pass, "{kind} {guard:?}");
+            }
+        }
+        fs::write(
+            &host_mountinfo,
+            format!("1 0 {major}:{minor} / / rw - ext4 /dev/sda rw\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            open_guard(check(&bound_usr)).status,
+            GuardStatus::Pass,
+            "{kind}"
+        );
+        fs::write(&host_mountinfo, &host_revision).unwrap();
+
+        let mut prefixed = processes(app_root, 0);
+        prefixed.procs[0].open = vec![Path::new("/").join(mount_dir).join("core22/1612/lib.so")];
+        assert_eq!(
+            open_guard(check(&prefixed)).status,
+            GuardStatus::Block,
+            "{kind}"
+        );
+
+        let write_stat = |state, threads| {
+            fs::write(
+                pid_dir.join("stat"),
+                format!(
+                    "{pid} (firefox) {state} 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 {threads} 0 400\n"
+                ),
+            )
+            .unwrap();
+        };
+        fs::write(pid_dir.join("comm"), "firefox\n").unwrap();
+        write_stat("S", 1);
+        fs::create_dir(pid_dir.join("fd")).unwrap();
+        symlink(snaps(&b).join("core22_1612.snap"), pid_dir.join("fd/9")).unwrap();
+        fs::write(
+            pid_dir.join("maps"),
+            format!("1000-2000 r--p 00000000 07:01 1 /{mount_dir}/core22/1612/lib.so\n"),
+        )
+        .unwrap();
+        let mounts_only = Processes::read_from(&proc_dir);
+        assert_eq!(mounts_only.unreadable, 1);
+        assert!(mounts_only.procs[0].open.is_empty());
+        let guard = open_guard(check(&mounts_only));
+        if is_base {
+            assert_eq!(guard.status, GuardStatus::Block, "{kind} {guard:?}");
+            assert!(guard.detail.contains("runtime mounts"));
+        } else {
+            assert_eq!(guard.status, GuardStatus::Pass, "{kind} {guard:?}");
+        }
+
+        if is_base {
+            fs::write(&mountinfo, &base_root).unwrap();
+            let id = found[0].id.clone();
+            let selection = Selection {
+                tier: None,
+                select: vec![id.clone()],
+                free: None,
+            };
+            let scan = PlanScan {
+                roots: vec![b.to_string_lossy().into_owned()],
+                one_filesystem: true,
+                detectors: None,
+            };
+            let plan_with = |procs| {
+                plan::build(
+                    found.clone(),
+                    &selection,
+                    &tree,
+                    &cx,
+                    procs,
+                    "host".into(),
+                    scan.clone(),
+                )
+                .unwrap()
+            };
+            assert_eq!(plan_with(&mounts_only).blocked.len(), 1);
+            let plan = plan_with(&Processes::default());
+            let plan = serde_json::from_slice(&serde_json::to_vec(&plan).unwrap()).unwrap();
+            let policy = Policy {
+                confirm: vec![id],
+                ..Policy::default()
+            };
+            let fresh = det.detect(&tree, &cx).unwrap();
+            let idle = apply::evaluate(
+                &plan,
+                fresh.clone(),
+                &tree,
+                &cx,
+                &Processes::default(),
+                &policy,
+            );
+            assert!(idle[0].ready(), "{:?}", idle[0].item);
+            let checks = apply::evaluate(&plan, fresh, &tree, &cx, &mounts_only, &policy);
+            assert_eq!(
+                checks[0].item.outcome,
+                ApplyOutcome::Skipped,
+                "{:?}",
+                checks[0].item
+            );
+            assert!(checks[0].item.guards.iter().any(|g| {
+                g.name == "in-use-open"
+                    && g.status == GuardStatus::Block
+                    && g.detail.contains("filesystem root")
+            }));
+        }
+
+        symlink(&mount, pid_dir.join("root")).unwrap();
+        let sampled = Processes::read_from(&proc_dir);
+        assert_eq!(sampled.procs[0].root, None);
+        let guard = open_guard(check(&sampled));
+        if is_base {
+            assert_eq!(guard.status, GuardStatus::Block, "{kind} {guard:?}");
+            assert!(guard.detail.contains("is the filesystem root"));
+        } else {
+            assert_eq!(guard.status, GuardStatus::Pass, "{kind} {guard:?}");
+        }
+        fs::remove_file(pid_dir.join("root")).unwrap();
+        fs::remove_file(&mountinfo).unwrap();
+        for threads in [2, 1] {
+            write_stat("Z", threads);
+            let guard = open_guard(check(&bound_usr));
+            assert_eq!(guard.status, GuardStatus::Pass, "{kind} {guard:?}");
+            assert_eq!(
+                guard.detail.contains("process mounts could not be checked"),
+                is_base && threads > 1,
+                "{kind} {guard:?}"
+            );
+        }
+
+        if !running_as_root() {
+            let parent = mount.parent().unwrap();
+            let _restore = Chmod(parent.to_owned(), fs::metadata(parent).unwrap().mode());
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o000)).unwrap();
+            let guard = open_guard(check(&Processes::default()));
+            if is_base {
+                assert_eq!(guard.status, GuardStatus::Block, "{kind} {guard:?}");
+                assert!(guard.detail.contains("cannot check snap mount"));
+            } else {
+                assert_eq!(guard.status, GuardStatus::Pass, "{kind} {guard:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_parallel_instance_running_from_its_disabled_revision_blocks() {
     let (_t, b) = base();
     let dir = snaps(&b);
@@ -421,12 +727,14 @@ fn a_parallel_instance_running_from_its_disabled_revision_blocks() {
             &cx,
             &Processes {
                 procs: vec![Proc {
+                    root: None,
                     pid: 4545,
                     name: "firefox".into(),
                     cwd: Some(PathBuf::from("/")),
                     open: vec![PathBuf::from(open)],
                 }],
                 unreadable: 0,
+                ..Processes::default()
             },
             "host".into(),
             PlanScan {
@@ -792,12 +1100,14 @@ fn plan_and_apply_remove_one_revision_and_skip_it_once_reverted() {
     // A process with the .snap file open: blocked.
     let busy = Processes {
         procs: vec![Proc {
+            root: None,
             pid: 4242,
             name: "unsquashfs".into(),
             cwd: Some(PathBuf::from("/")),
             open: vec![file.clone()],
         }],
         unreadable: 0,
+        ..Processes::default()
     };
     let plan = plan_with(&busy);
     assert!(plan.items.is_empty(), "{plan:?}");
@@ -821,12 +1131,14 @@ fn plan_and_apply_remove_one_revision_and_skip_it_once_reverted() {
     ] {
         let running = Processes {
             procs: vec![Proc {
+                root: None,
                 pid: 4343,
                 name: "firefox".into(),
                 cwd: Some(PathBuf::from(cwd)),
                 open: vec![PathBuf::from(open)],
             }],
             unreadable: 0,
+            ..Processes::default()
         };
         let plan = plan_with(&running);
         assert!(plan.items.is_empty(), "{cwd} {open}: {plan:?}");
@@ -843,6 +1155,7 @@ fn plan_and_apply_remove_one_revision_and_skip_it_once_reverted() {
     // prefix, do not block the disabled one.
     let other = Processes {
         procs: vec![Proc {
+            root: None,
             pid: 4444,
             name: "firefox".into(),
             cwd: Some(PathBuf::from("/var/snap/firefox/9137")),
@@ -853,12 +1166,14 @@ fn plan_and_apply_remove_one_revision_and_skip_it_once_reverted() {
             ],
         }],
         unreadable: 0,
+        ..Processes::default()
     };
     assert_eq!(plan_with(&other).items.len(), 1);
 
     let idle = Processes {
         procs: vec![],
         unreadable: 0,
+        ..Processes::default()
     };
     let plan = plan_with(&idle);
     assert_eq!(plan.items.len(), 1, "{plan:?}");

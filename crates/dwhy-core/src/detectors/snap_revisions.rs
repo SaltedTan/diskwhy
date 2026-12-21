@@ -175,6 +175,7 @@ struct Disabled {
     name: String,
     revision: String,
     active: String,
+    kind: String,
 }
 
 /// The disabled revisions of the snaps `body` lists. `Err` when the body is
@@ -221,6 +222,7 @@ fn disabled_revisions(body: &[u8]) -> Result<Vec<Disabled>, String> {
                 name: name.to_string(),
                 revision: e.revision.clone(),
                 active: active.clone(),
+                kind: kind.clone(),
             });
         }
     }
@@ -392,6 +394,7 @@ impl SnapRevisions {
         }
 
         let finding = Finding {
+            snap_type: Some(d.kind.clone()),
             file_identity: Some(FileIdentity {
                 dev: st.st_dev,
                 ino: st.st_ino,

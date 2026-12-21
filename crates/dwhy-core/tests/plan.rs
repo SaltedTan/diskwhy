@@ -69,6 +69,7 @@ fn ctx() -> DetectContext {
 fn finding(detector: &str, path: &Path, bytes: u64, tier: Tier) -> Finding {
     let path = path.to_string_lossy().into_owned();
     Finding {
+        snap_type: None,
         file_identity: None,
         id: finding_id(detector, &path),
         detector: detector.into(),
@@ -275,12 +276,14 @@ fn guard_blocked_finding_moves_to_blocked() {
     let busy = dir(&b.join("cache"));
     let procs = Processes {
         procs: vec![Proc {
+            root: None,
             pid: 4242,
             name: "uv".into(),
             cwd: Some(busy.join("sub")),
             open: vec![],
         }],
         unreadable: 0,
+        ..Processes::default()
     };
     let p = build(&b, tiers(&b), &Selection::default(), &procs);
     assert!(p.items.is_empty());
@@ -302,12 +305,14 @@ fn only_a_named_blocked_finding_counts_as_selected_blocked() {
     let busy = dir(&b.join("cache"));
     let procs = Processes {
         procs: vec![Proc {
+            root: None,
             pid: 4242,
             name: "uv".into(),
             cwd: Some(busy.clone()),
             open: vec![],
         }],
         unreadable: 0,
+        ..Processes::default()
     };
     // Picked by the default ceiling: listed as blocked, not a skip.
     let by_tier = build(&b, tiers(&b), &Selection::default(), &procs);
@@ -1317,12 +1322,14 @@ fn free_skips_guard_blocked_and_advice_only_findings() {
     let busy = dir(&b.join("busy"));
     let procs = Processes {
         procs: vec![Proc {
+            root: None,
             pid: 4242,
             name: "uv".into(),
             cwd: Some(busy.clone()),
             open: vec![],
         }],
         unreadable: 0,
+        ..Processes::default()
     };
     let mut advice = finding(
         "user-cache",

@@ -581,12 +581,14 @@ fn plan_blocks_while_apt_holds_the_lock_and_apply_runs_the_pinned_clean() {
     // apt holding archives/lock open: blocked.
     let busy = Processes {
         procs: vec![Proc {
+            root: None,
             pid: 4242,
             name: "apt-get".into(),
             cwd: Some(PathBuf::from("/")),
             open: vec![lock.clone()],
         }],
         unreadable: 0,
+        ..Processes::default()
     };
     let plan = plan_with(&busy);
     assert!(plan.items.is_empty(), "{plan:?}");
@@ -605,6 +607,7 @@ fn plan_blocks_while_apt_holds_the_lock_and_apply_runs_the_pinned_clean() {
     let idle = Processes {
         procs: vec![],
         unreadable: 0,
+        ..Processes::default()
     };
     let plan = plan_with(&idle);
     assert_eq!(plan.items.len(), 1, "{plan:?}");

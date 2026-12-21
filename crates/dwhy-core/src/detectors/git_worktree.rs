@@ -340,6 +340,7 @@ impl GitWorktree {
                 None => Tier::Review,
             };
             let finding = Finding {
+                snap_type: None,
                 file_identity: None,
                 id: finding_id(self.name(), &path_s),
                 detector: self.name().into(),
@@ -380,6 +381,7 @@ impl GitWorktree {
                 .map(|e| e.path.display().to_string())
                 .collect();
             let finding = Finding {
+                snap_type: None,
                 file_identity: None,
                 id: finding_id(self.name(), &path_s),
                 detector: self.name().into(),

@@ -1252,6 +1252,7 @@ mod tests {
 
     fn finding(detector: &str, path: &str, bytes: u64, tier: Tier, kind: ActionKind) -> Finding {
         Finding {
+            snap_type: None,
             file_identity: None,
             id: format!("f_{path}"),
             detector: detector.into(),

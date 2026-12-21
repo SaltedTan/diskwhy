@@ -406,6 +406,7 @@ fn candidate(ctx: &DetectContext, c: &Inspect, b: Big) -> Candidate {
 
     let path_s = b.path.to_string_lossy().into_owned();
     let finding = Finding {
+        snap_type: None,
         file_identity: Some(FileIdentity {
             dev: b.st.st_dev,
             ino: b.st.st_ino,

@@ -152,6 +152,7 @@ impl Docker for Fake {
 fn volume_finding(name: &str) -> Finding {
     let path = format!("docker://volume/{name}");
     Finding {
+        snap_type: None,
         file_identity: None,
         id: finding_id("docker-volume", &path),
         detector: "docker-volume".into(),

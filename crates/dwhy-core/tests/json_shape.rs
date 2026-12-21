@@ -117,6 +117,7 @@ fn sample() -> ScanReport {
             rerun: Some("sudo /usr/local/bin/dwhy scan /".into()),
         }],
         findings: vec![Finding {
+            snap_type: None,
             file_identity: None,
             id: "f_7c1e".into(),
             detector: "docker-volume".into(),
@@ -224,6 +225,7 @@ fn summary_finding(
     kind: ActionKind,
 ) -> Finding {
     Finding {
+        snap_type: None,
         file_identity: None,
         id: id.into(),
         detector: "cargo-target".into(),
@@ -346,6 +348,7 @@ fn command_action_shape() {
 
 fn plan_finding(id: &str, detector: &str, path: &str, tier: Tier, action: Action) -> Finding {
     Finding {
+        snap_type: None,
         file_identity: None,
         id: id.into(),
         detector: detector.into(),
@@ -1044,6 +1047,7 @@ fn watch_report_shape() {
 
 fn probed_finding() -> Finding {
     Finding {
+        snap_type: None,
         file_identity: None,
         id: "f_7c1e00000000".into(),
         detector: "docker-volume".into(),

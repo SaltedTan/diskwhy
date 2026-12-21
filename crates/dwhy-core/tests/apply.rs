@@ -232,6 +232,7 @@ fn ctx() -> DetectContext {
 fn finding(detector: &str, path: &Path, tier: Tier) -> Finding {
     let path = path.to_string_lossy().into_owned();
     Finding {
+        snap_type: None,
         file_identity: None,
         id: finding_id(detector, &path),
         detector: detector.into(),
@@ -873,12 +874,14 @@ fn guards_run_again_at_apply() {
     let plan = make_plan(&b, found.clone());
     let procs = Processes {
         procs: vec![Proc {
+            root: None,
             pid: 777,
             name: "pip".into(),
             cwd: Some(b.join("cache")),
             open: vec![],
         }],
         unreadable: 0,
+        ..Processes::default()
     };
     let checks = apply::evaluate(
         &plan,
@@ -1733,6 +1736,7 @@ fn a_checked_descendant_that_reappears_after_its_childs_removal_blocks_the_paren
 fn docker_volume(name: &str) -> Finding {
     let path = format!("docker://volume/{name}");
     Finding {
+        snap_type: None,
         file_identity: None,
         id: finding_id("docker-volume", &path),
         detector: "docker-volume".into(),

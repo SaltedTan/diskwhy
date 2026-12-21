@@ -68,6 +68,7 @@ fn ctx() -> DetectContext {
 
 fn finding(path: &str, tier: Tier) -> Finding {
     Finding {
+        snap_type: None,
         file_identity: None,
         id: "f_test".into(),
         detector: "stale-tree".into(),
@@ -709,12 +710,35 @@ fn processes_with(pid: u32, ready: impl Fn(&Proc) -> bool) -> Processes {
 }
 
 #[test]
+fn process_coverage_distinguishes_a_live_thread_group_from_an_exited_process() {
+    let (_t, b) = base();
+    let write_stat = |pid, state, flags, threads| {
+        let dir = b.join(format!("{pid}"));
+        write(
+            &dir.join("stat"),
+            &format!(
+                "{pid} (worker ) group) {state} 1 1 1 0 -1 {flags} 0 0 0 0 0 0 0 0 20 0 {threads} 0 400\n"
+            ),
+        );
+        write(&dir.join("cmdline"), "");
+    };
+    write_stat(42_000_000, "S", 2_097_152, 1);
+    write_stat(42_000_001, "Z", 0, 1);
+    assert_eq!(Processes::read_from(&b).unreadable, 0);
+
+    write_stat(42_000_002, "Z", 0, 2);
+    assert_eq!(Processes::read_from(&b).unreadable, 1);
+}
+
+#[test]
 fn a_process_working_inside_blocks() {
     let (_t, b) = base();
     let target = b.join("busy");
     write(&target.join("deep/f"), "x");
     let child = sleep_in(&target.join("deep"), Stdio::null());
     let procs = processes_with(child.0.id(), |p| p.name == "sleep");
+    let sleep = procs.procs.iter().find(|p| p.pid == child.0.id()).unwrap();
+    assert_eq!(sleep.root, None);
     let (tier, g) = guards_with(&b, &target, &ctx(), &procs);
     assert_eq!(tier, Tier::Blocked);
     let c = get(&g, "in-use-cwd");
@@ -755,19 +779,22 @@ fn injected_processes_are_used() {
     write(&target.join("f"), "x");
     let procs = Processes {
         procs: vec![Proc {
+            root: None,
             pid: 7,
             name: "python3".into(),
             cwd: Some(PathBuf::from("/elsewhere")),
             open: vec![target.join("f")],
         }],
         unreadable: 2,
+        ..Processes::default()
     };
     let (_, g) = guards_with(&b, &target, &ctx(), &procs);
     assert!(get(&g, "in-use-open").detail.contains("python3 (pid 7)"));
     let c = get(&g, "in-use-cwd");
     assert_eq!(c.status, GuardStatus::Pass);
     assert!(
-        c.detail.contains("2 processes of other users"),
+        c.detail
+            .contains("incomplete process path checks (2 skipped)"),
         "{}",
         c.detail
     );

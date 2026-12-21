@@ -85,6 +85,7 @@ impl Detector for CargoTarget {
                 },
             };
             let finding = Finding {
+                snap_type: None,
                 file_identity: None,
                 id: finding_id(self.name(), &path_s),
                 detector: self.name().into(),

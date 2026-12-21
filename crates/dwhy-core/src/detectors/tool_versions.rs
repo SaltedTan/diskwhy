@@ -900,6 +900,7 @@ impl ToolVersions {
         }
         reason.push_str(&format!("): {}", plan.why));
         let finding = Finding {
+            snap_type: None,
             file_identity: t.file_identity,
             id: finding_id(self.name(), &path_s),
             detector: self.name().into(),

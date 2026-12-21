@@ -522,6 +522,8 @@ pub struct Finding {
     /// Omitted from serialized findings.
     #[serde(skip)]
     pub file_identity: Option<FileIdentity>,
+    #[serde(skip)]
+    pub snap_type: Option<String>,
     pub id: String,
     pub detector: String,
     /// The probe that added evidence to this finding, when one did.
@@ -1480,6 +1482,7 @@ mod tests {
         kind: ActionKind,
     ) -> Finding {
         Finding {
+            snap_type: None,
             file_identity: None,
             id: format!("f_{path}"),
             detector: "test".into(),
