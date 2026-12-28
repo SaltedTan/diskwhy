@@ -249,6 +249,76 @@ fn save_writes_a_private_compressed_file_and_never_replaces_one() {
 }
 
 #[test]
+fn same_second_lookup_and_daily_retention_use_the_numeric_suffix() {
+    let t = tempfile::tempdir().unwrap();
+    let mut snap = sample("2026-11-16T06:00:00Z", &["/home/u"]);
+    let now = snapshot::parse_time(&snap.created_at).unwrap();
+    let ids: Vec<_> = (0..=10)
+        .map(|n| {
+            snap.created_at = format!("2026-11-16T06:00:00.{n:02}Z");
+            snapshot::save(t.path(), &snap, now).unwrap().snapshot.id
+        })
+        .collect();
+    assert_eq!(ids[10], format!("{}-10", ids[0]));
+    let latest = snapshot::find(
+        t.path(),
+        &snapshot::Since::Last,
+        &snap.host,
+        snap.uid,
+        Some((&snap.scan.roots, true)),
+        now,
+    )
+    .unwrap();
+    assert_eq!(latest.id.as_ref(), Some(&ids[10]));
+    assert_eq!(latest.snapshot, snap);
+    let mut entries = snapshot::list(t.path()).unwrap();
+    assert_eq!(
+        entries.iter().map(|e| &e.id).collect::<Vec<_>>(),
+        ids.iter().collect::<Vec<_>>()
+    );
+    entries.reverse();
+    let pruned = snapshot::to_prune(&entries, now + 3 * DAY);
+    assert_eq!(pruned.len(), 10);
+    assert!(pruned.iter().all(|e| e.id != ids[10]));
+}
+
+#[test]
+fn save_retries_without_unlinking_another_writers_temp_file() {
+    let t = tempfile::tempdir().unwrap();
+    let snap = sample("2026-11-16T06:00:00Z", &["/home/u"]);
+    let now = snapshot::parse_time(&snap.created_at).unwrap();
+    let id = format!("20261116T060000Z-{}", snapshot::scope_of(&snap));
+    let occupied = t.path().join(format!(".tmp-{}-{id}", std::process::id()));
+    fs::write(&occupied, b"another save").unwrap();
+    let saved = snapshot::save(t.path(), &snap, now);
+    assert_eq!(fs::read(&occupied).unwrap(), b"another save");
+    let saved = saved.unwrap().snapshot;
+    assert_eq!(saved.id, id);
+    assert_eq!(snapshot::load(Path::new(&saved.path)).unwrap(), snap);
+    assert_eq!(fs::read_dir(t.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn concurrent_saves_publish_each_writers_own_data() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    let gate = std::sync::Barrier::new(8);
+    std::thread::scope(|threads| {
+        for i in 0..8 {
+            let gate = &gate;
+            threads.spawn(move || {
+                let snap = sample(&format!("2026-11-16T06:00:00.{i}Z"), &["/home/u"]);
+                gate.wait();
+                let saved = snapshot::save(dir, &snap, 0).unwrap().snapshot;
+                assert_eq!(snapshot::load(Path::new(&saved.path)).unwrap(), snap);
+            });
+        }
+    });
+    assert_eq!(snapshot::list(dir).unwrap().len(), 8);
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 8);
+}
+
+#[test]
 fn load_rejects_what_is_not_a_snapshot() {
     let t = tempfile::tempdir().unwrap();
     let plain = t.path().join("plain.json.gz");

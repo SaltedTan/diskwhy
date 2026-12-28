@@ -188,6 +188,22 @@ fn selected(app: &App) -> String {
     b.label(b.selected_row().unwrap())
 }
 
+#[track_caller]
+fn select_tree_row(app: &mut App, target: &str, step: KeyCode) {
+    for i in 0..app.browser().unwrap().rows.len() {
+        if i > 0 {
+            press(app, &[step]);
+        }
+        if selected(app) == target {
+            return;
+        }
+    }
+    panic!(
+        "could not reach {target:?} with {step:?} among {:?}",
+        labels(app)
+    );
+}
+
 #[test]
 fn scanning_screen_80x24() {
     let progress = Arc::new(Progress::default());
@@ -425,9 +441,7 @@ fn unreadable_directories_are_listed_and_marked() {
     assert!(render(&mut app, 80, 24, None).contains("locked/  [unreadable]"));
     // Inside it: nothing to list, and the screen says why.
     press(&mut app, &[KeyCode::End]);
-    while selected(&app) != "locked/" {
-        press(&mut app, &[KeyCode::Up]);
-    }
+    select_tree_row(&mut app, "locked/", KeyCode::Up);
     press(&mut app, &[KeyCode::Enter]);
     for mode in [SizeMode::Apparent, SizeMode::Allocated] {
         assert_eq!(app.mode, mode);
@@ -479,9 +493,7 @@ fn combined_diagnostics_leave_the_directory_name_visible_at_80x24() {
     assert!(vendor.ends_with("…]\""), "{screen}");
     assert!(row("a-rathe…ry-name/  [2 entries unreadable, read error").ends_with("…]\""));
 
-    while selected(&app) != "vendor/" {
-        press(&mut app, &[KeyCode::Down]);
-    }
+    select_tree_row(&mut app, "vendor/", KeyCode::Down);
     press(&mut app, &[KeyCode::Enter]);
     let screen = render(&mut app, 80, 24, Some(&root));
     // The empty directory's message wraps instead of running off the row.
@@ -841,6 +853,17 @@ fn selected_path(app: &App) -> String {
         .unwrap()
         .path
         .clone()
+}
+
+#[track_caller]
+fn select_finding(app: &mut App, target: &str) {
+    for i in 0..app.browser().unwrap().findings.shown.len() {
+        press(app, &[if i == 0 { KeyCode::Home } else { KeyCode::Down }]);
+        if selected_path(app) == target {
+            return;
+        }
+    }
+    panic!("could not reach {target:?} among {:?}", shown_paths(app));
 }
 
 fn shown_paths(app: &App) -> Vec<String> {
@@ -2096,10 +2119,7 @@ fn marked_app(paths: &[&str]) -> (Fixture, App) {
     let (f, mut app) = findings_app(mixed_findings(), Some(BASE));
     press(&mut app, &[KeyCode::Tab]);
     for p in paths {
-        press(&mut app, &[KeyCode::Home]);
-        while selected_path(&app) != *p {
-            press(&mut app, &[KeyCode::Down]);
-        }
+        select_finding(&mut app, p);
         press(&mut app, &[KeyCode::Char(' ')]);
     }
     (f, app)
@@ -2154,10 +2174,7 @@ fn space_marks_and_unmarks_and_marks_survive_filter_and_tab() {
     );
 
     // Space again unmarks.
-    press(&mut app, &[KeyCode::Home]);
-    while selected_path(&app) != "/home/me/.cache/pip" {
-        press(&mut app, &[KeyCode::Down]);
-    }
+    select_finding(&mut app, "/home/me/.cache/pip");
     press(&mut app, &[KeyCode::Char(' ')]);
     assert_eq!(
         marked(&app),
@@ -2552,10 +2569,7 @@ fn p_leaves_out_a_mark_that_became_advice_only() {
         root.join("app/target").to_string_lossy(),
         advice_path.into(),
     ] {
-        press(&mut app, &[KeyCode::Home]);
-        while selected_path(&app) != p {
-            press(&mut app, &[KeyCode::Down]);
-        }
+        select_finding(&mut app, &p);
         press(&mut app, &[KeyCode::Char(' ')]);
     }
     assert_eq!(marked(&app).len(), 2);
@@ -2572,10 +2586,8 @@ fn p_leaves_out_a_mark_that_became_advice_only() {
     assert!(screen.contains("now advice-only: "), "{screen}");
 
     // Only the advice-only mark: no plan, and it says why.
-    press(&mut app, &[KeyCode::Esc, KeyCode::Home]);
-    while selected_path(&app) != root.join("app/target").to_string_lossy() {
-        press(&mut app, &[KeyCode::Down]);
-    }
+    press(&mut app, &[KeyCode::Esc]);
+    select_finding(&mut app, &root.join("app/target").to_string_lossy());
     press(&mut app, &[KeyCode::Char(' '), KeyCode::Char('p')]);
     assert_eq!(marked(&app).len(), 1);
     run_build(&mut app, &Processes::default());
@@ -3561,13 +3573,10 @@ fn space_confirms_only_review_items() {
         confirmed(&app).is_empty(),
         "the rebuildable item has no box"
     );
+    let screen = render(&mut app, 80, 24, None);
     assert!(
-        app.message
-            .as_deref()
-            .unwrap()
-            .contains("only review items"),
-        "{:?}",
-        app.message
+        screen.contains("rebuildable: no confirmation needed"),
+        "{screen}"
     );
     press(&mut app, &[KeyCode::Down, KeyCode::Char(' ')]);
     assert_eq!(confirmed(&app), [review_id()]);

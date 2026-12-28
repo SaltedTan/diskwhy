@@ -255,6 +255,20 @@ pub struct Entry {
     pub scope: String,
 }
 
+impl Entry {
+    /// For a tie within one scope and second, compare the decimal counter
+    /// numerically, even if the id has more digits than fit in an integer.
+    fn order(&self) -> (i64, &str, usize, &str, &str) {
+        let n = self
+            .id
+            .split('-')
+            .nth(2)
+            .unwrap_or("")
+            .trim_start_matches('0');
+        (self.created, &self.scope, n.len(), n, &self.id)
+    }
+}
+
 /// Splits an id into its creation time and scope; `None` when it is not
 /// a snapshot id.
 pub fn parse_id(id: &str) -> Option<(i64, String)> {
@@ -303,7 +317,7 @@ pub fn list(dir: &Path) -> Result<Vec<Entry>, String> {
             scope,
         });
     }
-    out.sort_by(|a, b| a.created.cmp(&b.created).then_with(|| a.id.cmp(&b.id)));
+    out.sort_by(|a, b| a.order().cmp(&b.order()));
     Ok(out)
 }
 
@@ -316,7 +330,7 @@ pub fn to_prune(entries: &[Entry], now: i64) -> Vec<&Entry> {
     let mut newest: HashMap<(&str, i64), &Entry> = HashMap::new();
     for e in entries {
         let slot = newest.entry((e.scope.as_str(), day(e))).or_insert(e);
-        if (e.created, &e.id) > (slot.created, &slot.id) {
+        if e.order() > slot.order() {
             *slot = e;
         }
     }
@@ -369,6 +383,29 @@ pub struct Saved {
     pub prune_error: Option<String>,
 }
 
+fn names(base: &str) -> impl Iterator<Item = String> {
+    std::iter::once(base.to_owned()).chain((1..1000).map(move |n| format!("{base}-{n}")))
+}
+
+fn create_temp(dir: &Path, base: &str) -> Result<(PathBuf, fs::File), String> {
+    let prefix = format!(".tmp-{}-{base}", std::process::id());
+    for name in names(&prefix) {
+        let path = dir.join(name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(&path)
+        {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("cannot create {}: {e}", path.display())),
+        }
+    }
+    Err(format!("too many temporary files for snapshot {base}"))
+}
+
 /// Writes `snap` to `dir` (created 0700 when missing) as a new 0600 file,
 /// never replacing one, then prunes old snapshots. An `Err` means nothing
 /// was saved.
@@ -385,29 +422,14 @@ pub fn save(dir: &Path, snap: &Snapshot, now: i64) -> Result<Saved, String> {
     let data = enc.finish().map_err(|e| e.to_string())?;
 
     let base = format!("{}-{}", compact_time(created), scope_of(snap));
-    let tmp = dir.join(format!(".tmp-{}-{base}", std::process::id()));
-    let written = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-        .open(&tmp)
-        .and_then(|mut f| {
-            f.write_all(&data)?;
-            f.sync_all()
-        });
-    if let Err(e) = written {
+    let (tmp, mut file) = create_temp(dir, &base)?;
+    if let Err(e) = file.write_all(&data).and_then(|_| file.sync_all()) {
         let _ = fs::remove_file(&tmp);
         return Err(format!("cannot write {}: {e}", tmp.display()));
     }
     // A hard link never replaces an existing name, unlike rename.
     let mut linked = None;
-    for n in 0..1000 {
-        let id = if n == 0 {
-            base.clone()
-        } else {
-            format!("{base}-{n}")
-        };
+    for id in names(&base) {
         let path = dir.join(format!("{id}{SUFFIX}"));
         match fs::hard_link(&tmp, &path) {
             Ok(()) => {
