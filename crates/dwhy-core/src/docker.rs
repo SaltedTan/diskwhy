@@ -39,7 +39,7 @@ where
     Option::<Vec<T>>::deserialize(deserializer).map(|list| Some(list.unwrap_or_default()))
 }
 
-fn unmeasured_size() -> i64 {
+fn unmeasured() -> i64 {
     -1
 }
 
@@ -68,11 +68,12 @@ pub struct Image {
     pub repo_digests: Option<Vec<String>>,
     /// Seconds since the epoch.
     pub created: i64,
-    #[serde(default = "unmeasured_size")]
+    #[serde(default = "unmeasured")]
     pub size: i64,
     /// -1 when the daemon did not compute it.
     pub shared_size: i64,
     /// Containers using the image; -1 when not computed.
+    #[serde(default = "unmeasured")]
     pub containers: i64,
 }
 
@@ -110,9 +111,10 @@ pub struct Volume {
 #[serde(rename_all = "PascalCase", default)]
 pub struct VolumeUsage {
     /// -1 when not computed.
-    #[serde(default = "unmeasured_size")]
+    #[serde(default = "unmeasured")]
     pub size: i64,
     /// Containers referencing the volume; -1 when not computed.
+    #[serde(default = "unmeasured")]
     pub ref_count: i64,
 }
 
@@ -126,7 +128,7 @@ pub struct BuildCacheRecord {
     pub description: String,
     pub in_use: bool,
     pub shared: bool,
-    #[serde(default = "unmeasured_size")]
+    #[serde(default = "unmeasured")]
     pub size: i64,
     pub last_used_at: Option<String>,
 }
@@ -436,24 +438,25 @@ mod tests {
         let sock = dir.path().join("d.sock");
         let l = UnixListener::bind(&sock).unwrap();
         std::thread::spawn(move || {
-            for conn in l.incoming() {
-                let mut c = conn.unwrap();
-                // Read the whole request head (the client may send it in several
-                // writes): closing with unread bytes makes the client's read fail
-                // with ECONNRESET instead of seeing the reply.
-                let mut req = Vec::new();
-                let mut buf = [0u8; 1024];
-                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
-                    match c.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => req.extend_from_slice(&buf[..n]),
-                    }
+            let (mut c, _) = l.accept().unwrap();
+            drop(l);
+            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            // Read the whole request head (the client may send it in several
+            // writes): closing with unread bytes makes the client's read fail
+            // with ECONNRESET instead of seeing the reply.
+            let mut req = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                match c.read(&mut buf) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => req.extend_from_slice(&buf[..n]),
                 }
-                if reply.is_empty() {
-                    std::thread::sleep(Duration::from_secs(5));
-                } else {
-                    c.write_all(reply).unwrap();
-                }
+            }
+            if reply.is_empty() {
+                // Wait for the timed-out client to close its end.
+                let _ = c.read(&mut buf);
+            } else {
+                c.write_all(reply).unwrap();
             }
         });
         (dir, sock)

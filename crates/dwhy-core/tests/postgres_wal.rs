@@ -759,9 +759,11 @@ fn a_volume_recreated_since_it_was_listed_is_not_given_evidence() {
     let f = probe_listed(&fake, &listed_with(THEN));
     assert_eq!(evidence(&f).container, "pgwal-postgres-1");
 
-    // No creation time recorded or given: nothing to compare, as before.
+    // A missing timestamp cannot confirm the earlier identity.
     fake.set_json(&volume, serde_json::json!({"Name": VOLUME}));
-    assert!(probe_listed(&fake, &listed_with(THEN)).evidence.is_some());
+    assert_untouched(&probe_listed(&fake, &listed_with(THEN)));
+
+    // No creation time in the original listing: nothing to compare.
     let fake = Fake::recorded("psql-failing.txt");
     assert!(probe_listed(&fake, &listed_with("")).evidence.is_some());
     assert!(
@@ -823,6 +825,19 @@ fn an_unreachable_daemon_leaves_findings_as_detected() {
     let mut fake = Fake::recorded("psql-failing.txt");
     fake.gets.clear();
     assert_untouched(&probe(&fake));
+}
+
+#[test]
+fn malformed_sql_sizes_and_counts_fall_back_to_api_evidence() {
+    for (column, invalid) in [(0, "100.bad"), (1, "9.1"), (2, "7.bad"), (11, "5.")] {
+        let mut fake = Fake::recorded("psql-healthy.txt");
+        set_field(&mut fake, column, invalid);
+        let f = probe(&fake);
+        let ev = evidence(&f);
+        assert_eq!(ev.source, EvidenceSource::ApiOnly, "{column}: {invalid}");
+        assert_eq!(ev.wal_bytes, None);
+        assert!(fake.asked_for(&format!("GET /containers/{PG}/logs")));
+    }
 }
 
 #[test]
@@ -2109,6 +2124,27 @@ fn a_failing_archive_library_needs_the_configured_archiver_repaired() {
     let f = probe(&fake);
     assert_eq!(evidence(&f).archive_library.as_deref(), Some("***"));
     assert!(!serde_json::to_string(&f).unwrap().contains("SECRET"));
+}
+
+#[test]
+fn an_older_failure_does_not_hide_the_current_ready_backlog() {
+    let fake = heavy(&[(2, "151"), (4, "1794036300"), (11, "481")]);
+    let f = probe(&fake);
+    assert!(!postgres_wal::failing(evidence(&f)));
+    assert!(
+        f.reason.contains(
+            "481 WAL files wait to be archived and nothing archived since 2026-11-15T02:09:50Z"
+        ),
+        "{}",
+        f.reason
+    );
+    assert!(f.reason.contains("151 failures in total"), "{}", f.reason);
+    assert!(!f.reason.contains("archiving works again"));
+    assert!(
+        f.action
+            .text
+            .starts_with("check for a crashing or slow archiver")
+    );
 }
 
 #[test]

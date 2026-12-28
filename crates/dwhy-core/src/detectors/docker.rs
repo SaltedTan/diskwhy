@@ -51,6 +51,12 @@ fn parse_time(s: &str) -> Option<i64> {
         .map(|t| t.unix_timestamp())
 }
 
+/// Docker may omit CreatedAt or return a zero time for a volume driver
+/// that cannot report it. Neither can distinguish a recreated volume.
+fn volume_created(s: &str) -> Option<i64> {
+    parse_time(s).filter(|&t| t > 0)
+}
+
 fn finding(
     detector: &str,
     path: String,
@@ -181,7 +187,7 @@ pub fn docker_presence(snap: &Snapshot, path: &str) -> Option<DockerPresence> {
 /// the image or container id, or a volume's name and creation time (a
 /// volume has no id, and a volume recreated under the same name is another
 /// volume). `None` for build cache, which is many records, and for an
-/// object that is gone.
+/// object that is gone or a volume without a usable creation time.
 pub fn object_id(snap: &Snapshot, path: &str) -> Option<String> {
     if let Some(label) = path.strip_prefix("docker://image/") {
         snap.images()
@@ -197,6 +203,7 @@ pub fn object_id(snap: &Snapshot, path: &str) -> Option<String> {
         snap.volumes()
             .iter()
             .find(|v| v.name == name)
+            .filter(|v| volume_created(&v.created_at).is_some())
             .map(|v| format!("{}@{}", v.name, v.created_at))
     } else {
         None
@@ -317,8 +324,7 @@ fn build_cache(snap: &Snapshot, ctx: &DetectContext) -> Option<Finding> {
         .filter(|r| {
             r.last_used_at
                 .as_deref()
-                .and_then(parse_time)
-                .is_none_or(|t| t < cutoff)
+                .is_none_or(|s| parse_time(s).is_some_and(|t| t < cutoff))
         })
         .collect();
     let bytes: u64 = old.iter().map(|r| pos(r.size)).sum();
@@ -444,7 +450,7 @@ fn volumes(snap: &Snapshot, ctx: &DetectContext) -> Vec<Finding> {
             .map(|c| (container_name(c), c.state.as_str()))
             .collect();
         let anonymous = v.name.len() == 64 && v.name.bytes().all(|b| b.is_ascii_hexdigit());
-        let created = parse_time(&v.created_at);
+        let created = volume_created(&v.created_at);
         let path = format!("docker://volume/{}", v.name);
         if u.ref_count == 0 && users.is_empty() {
             if bytes < MIN_BYTES {
@@ -468,7 +474,17 @@ fn volumes(snap: &Snapshot, ctx: &DetectContext) -> Vec<Finding> {
                         .map(|t| format!("; created {} ago", age(ctx.now, t)))
                         .unwrap_or_default()
                 ),
-                command(ctx, &["volume", "rm", &v.name]),
+                if created.is_some() {
+                    command(ctx, &["volume", "rm", &v.name])
+                } else {
+                    Action {
+                        kind: ActionKind::Advice,
+                        text: "inspect the volume manually because Docker did not report a usable \
+                               creation time to verify its identity"
+                            .into(),
+                        argv: None,
+                    }
+                },
                 Recovery {
                     cost: "the data is gone; only remove it if nothing needs it".into(),
                     how: None,
