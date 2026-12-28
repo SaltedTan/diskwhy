@@ -1,7 +1,8 @@
 //! `dwhy-mcp`: a thin MCP server over `dwhy-core` for agent clients without
 //! a shell. Six tools (`scan`, `explain`, `diff`, `watch`, `plan`, `apply`)
 //! run the same code as `dwhy` ([`dwhy_core::ops`]) and return `diskwhy/v1`
-//! JSON as text; failures return an `ErrorReport` with `isError: true`.
+//! JSON as text. Failures return an `ErrorReport` with `isError: true`. A
+//! failed snapshot save includes the scan or diff report before that error.
 //!
 //! The person who launches the server sets what `apply` may do: the
 //! highest tier it removes (`--max-tier`, `regenerable` or `rebuildable`)
@@ -18,9 +19,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use dwhy_core::apply::{self, Audit, AuditInvocation, Policy};
+use dwhy_core::cancel::Cancel;
 use dwhy_core::detect;
 use dwhy_core::mounts::MountTable;
-use dwhy_core::ops;
+use dwhy_core::ops::{self, Frontend};
 use dwhy_core::plan::{self, Selection};
 use dwhy_core::report::{
     ApplyReport, DEFAULT_SUMMARY_DEPTH, DEFAULT_SUMMARY_DIRS, DEFAULT_SUMMARY_FINDINGS, ErrorKind,
@@ -87,8 +89,9 @@ pub struct Server {
 const INSTRUCTIONS: &str = "\
 diskwhy answers why a Linux disk is filling up and what is safe to remove. Tools return \
 diskwhy/v1 JSON (sizes in bytes); a failure is an ErrorReport (kind usage|error|refused, \
-message, hint, exit_code) with isError set. Workflow: `scan` a path (a compact summary by \
-default), `explain` a finding by id or path, `plan` findings, then pass the returned Plan \
+message, hint, exit_code) with isError set. A failed snapshot save returns the report \
+followed by the ErrorReport. Workflow: `scan` a path (a compact summary by default), \
+`explain` a finding by path or by id from a saved snapshot, `plan` findings, then pass the returned Plan \
 object unchanged to `apply` (try dry_run first). Tiers: regenerable (caches) < rebuildable \
 (build outputs) < review (needs a person) < blocked. `apply` removes at most the tier this \
 server was started with and never review items; for more, show the user the plan and let \
@@ -148,7 +151,7 @@ pub struct ScanParams {
     /// With summary: the deepest directory level kept (default 3).
     pub depth: Option<u32>,
     /// Smallest directory to report, e.g. "100M" (default: 1% of the
-    /// scanned total, at most 100M).
+    /// scanned total, bounded to 1–100 MiB).
     pub min_size: Option<String>,
     /// Descend into other filesystems mounted below the paths (default
     /// false).
@@ -183,7 +186,7 @@ impl From<ScanTier> for Tier {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ExplainParams {
-    /// A finding id (f_…, looked up in the snapshots), a path, or a
+    /// A finding id (f_…, requires a saved snapshot), a path, or a
     /// pseudo-path such as docker://volume/NAME.
     pub target: String,
     /// Run only these detectors.
@@ -315,9 +318,12 @@ impl Server {
             open_world_hint = false
         )
     )]
-    async fn scan(&self, Parameters(p): Parameters<ScanParams>) -> CallToolResult {
-        let fe = Quiet;
-        blocking(move || {
+    async fn scan(
+        &self,
+        Parameters(p): Parameters<ScanParams>,
+        context: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        blocking(context, move |fe| {
             if p.no_detectors == Some(true) && p.detectors.is_some() {
                 return Err(usage("'no_detectors' cannot be used with 'detectors'"));
             }
@@ -336,7 +342,7 @@ impl Server {
                 }),
                 snapshot: p.snapshot.unwrap_or(false),
             };
-            let out = ops::scan(&req, &fe).map_err(error)?;
+            let out = ops::scan(&req, fe).map_err(error)?;
             with_snapshot_error(&out.report, out.snapshot_error)
         })
         .await
@@ -353,10 +359,13 @@ impl Server {
             open_world_hint = false
         )
     )]
-    async fn explain(&self, Parameters(p): Parameters<ExplainParams>) -> CallToolResult {
-        let fe = Quiet;
-        blocking(move || {
-            let report = ops::explain(&p.target, p.detectors.as_deref(), &fe).map_err(error)?;
+    async fn explain(
+        &self,
+        Parameters(p): Parameters<ExplainParams>,
+        context: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        blocking(context, move |fe| {
+            let report = ops::explain(&p.target, p.detectors.as_deref(), fe).map_err(error)?;
             content(&report)
         })
         .await
@@ -376,9 +385,12 @@ impl Server {
             open_world_hint = false
         )
     )]
-    async fn diff(&self, Parameters(p): Parameters<DiffParams>) -> CallToolResult {
-        let fe = Quiet;
-        blocking(move || {
+    async fn diff(
+        &self,
+        Parameters(p): Parameters<DiffParams>,
+        context: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        blocking(context, move |fe| {
             if p.no_detectors == Some(true) && p.detectors.is_some() {
                 return Err(usage("'no_detectors' cannot be used with 'detectors'"));
             }
@@ -397,7 +409,7 @@ impl Server {
                 detectors: p.detectors,
                 snapshot: p.snapshot.unwrap_or(false),
             };
-            let out = ops::diff(&req, &fe).map_err(error)?;
+            let out = ops::diff(&req, fe).map_err(error)?;
             with_snapshot_error(&out.report, out.snapshot_error)
         })
         .await
@@ -410,9 +422,12 @@ impl Server {
         name = "watch",
         annotations(title = "Watch growth", read_only_hint = true, open_world_hint = false)
     )]
-    async fn watch(&self, Parameters(p): Parameters<WatchParams>) -> CallToolResult {
-        let fe = Quiet;
-        blocking(move || {
+    async fn watch(
+        &self,
+        Parameters(p): Parameters<WatchParams>,
+        context: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        blocking(context, move |fe| {
             let duration = p.duration.as_deref().unwrap_or("60s");
             let window_secs =
                 parse_arg("duration", duration, |s| match units::parse_duration(s)? {
@@ -427,7 +442,10 @@ impl Server {
                 cross_filesystems: p.cross_filesystems.unwrap_or(false),
                 no_docker: p.no_docker.unwrap_or(false),
             };
-            let report = ops::watch(&req, &fe).map_err(error)?;
+            // All MCP tools fail closed on malformed policy, even for a watch
+            // that runs neither detectors nor guards.
+            ops::policy_config().map_err(error)?;
+            let report = ops::watch(&req, fe).map_err(error)?;
             content(&report)
         })
         .await
@@ -444,9 +462,12 @@ impl Server {
             open_world_hint = false
         )
     )]
-    async fn plan(&self, Parameters(p): Parameters<PlanParams>) -> CallToolResult {
-        let fe = Quiet;
-        blocking(move || {
+    async fn plan(
+        &self,
+        Parameters(p): Parameters<PlanParams>,
+        context: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        blocking(context, move |fe| {
             let select = p.select.unwrap_or_default();
             if p.free.is_some() && !select.is_empty() {
                 return Err(usage("'free' cannot be used with 'select'"));
@@ -471,7 +492,7 @@ impl Server {
                     free,
                 },
             };
-            let out = ops::plan(&req, &fe).map_err(error)?;
+            let out = ops::plan(&req, fe).map_err(error)?;
             content(&out.plan)
         })
         .await
@@ -493,14 +514,28 @@ impl Server {
             open_world_hint = false
         )
     )]
-    async fn apply(&self, Parameters(p): Parameters<ApplyParams>) -> CallToolResult {
+    async fn apply(
+        &self,
+        Parameters(p): Parameters<ApplyParams>,
+        context: RequestContext<RoleServer>,
+    ) -> CallToolResult {
         // Not routed when read-only; refused here too, whatever calls it.
         if self.options.read_only {
             return error_result(&read_only_refusal());
         }
-        let _one_at_a_time = self.apply_lock.lock().await;
+        let lock = tokio::select! {
+            biased;
+            _ = context.ct.cancelled() => return error_result(&error("request cancelled")),
+            lock = self.apply_lock.clone().lock_owned() => lock,
+        };
         let max_tier = self.options.max_tier;
-        blocking(move || run_apply(p, max_tier, &Quiet)).await
+        blocking(context, move |fe| {
+            // Even if the async handler goes away, a dispatched action
+            // finishes under the lock, including its final audit record.
+            let _one_at_a_time = lock;
+            run_apply(p, max_tier, fe)
+        })
+        .await
     }
 }
 
@@ -516,7 +551,7 @@ fn read_only_refusal() -> ErrorReport {
 
 /// `apply` under the server's ceiling: no confirmations, no terminal, as if
 /// `dwhy apply --yes` ran with no terminal.
-fn run_apply(p: ApplyParams, max_tier: MaxTier, fe: &Quiet) -> Result<Vec<ContentBlock>, Failure> {
+fn run_apply(p: ApplyParams, max_tier: MaxTier, fe: &Quiet) -> Result<CallToolResult, Failure> {
     let text = serde_json::to_string(&p.plan).map_err(|e| error(e.to_string()))?;
     let plan = plan::parse(&text).map_err(error)?;
     if let Some(names) = &plan.scan.detectors {
@@ -542,10 +577,22 @@ fn run_apply(p: ApplyParams, max_tier: MaxTier, fe: &Quiet) -> Result<Vec<Conten
     if p.dry_run.unwrap_or(false) {
         return content(&apply::report(&plan, &checks, &policy, true, &env));
     }
-    let mut audit = Audit::open_placed(Audit::default_path().as_deref()).map_err(error)?;
     let mounts =
         MountTable::read().map_err(|e| error(format!("cannot read the mount table: {e}")))?;
-    let audit_errors = apply::execute(&plan, &mut checks, &mut audit, &mounts, &env, &mut |_| {});
+    fe.check_cancelled().map_err(error)?;
+    let mut audit = Audit::open_placed(Audit::default_path().as_deref()).map_err(error)?;
+    let audit_errors = apply::execute_until(
+        &plan,
+        &mut checks,
+        &mut audit,
+        &mounts,
+        &env,
+        &mut |_| {},
+        apply::ExecuteOptions {
+            stop: &|| fe.context.ct.is_cancelled(),
+            isolate_commands: false,
+        },
+    );
     for e in audit_errors {
         log("error", &e);
     }
@@ -560,9 +607,23 @@ fn mcp_wording(s: &str) -> String {
 }
 
 /// How the server walks: no progress, no status lines, warnings on stderr.
-struct Quiet;
+struct Quiet {
+    context: RequestContext<RoleServer>,
+    commands: Cancel,
+}
 
-impl ops::Frontend for Quiet {
+impl Frontend for Quiet {
+    fn check_cancelled(&self) -> ops::Result<()> {
+        if self.context.ct.is_cancelled() {
+            return Err("request cancelled".into());
+        }
+        Ok(())
+    }
+
+    fn command_cancel(&self) -> Option<&Cancel> {
+        Some(&self.commands)
+    }
+
     fn measure(
         &self,
         paths: &[PathBuf],
@@ -596,21 +657,40 @@ fn log(level: &str, msg: &str) {
 }
 
 /// Runs `f` on a blocking thread: walks, detectors and guards block.
-async fn blocking<F>(f: F) -> CallToolResult
+async fn blocking<F>(context: RequestContext<RoleServer>, f: F) -> CallToolResult
 where
-    F: FnOnce() -> Result<Vec<ContentBlock>, Failure> + Send + 'static,
+    F: FnOnce(&Quiet) -> Result<CallToolResult, Failure> + Send + 'static,
 {
-    match tokio::task::spawn_blocking(f).await {
-        Ok(Ok(blocks)) => CallToolResult::success(blocks),
+    let ct = context.ct.clone();
+    let commands = Cancel::default();
+    let fe = Quiet {
+        context,
+        commands: commands.clone(),
+    };
+    let mut work = tokio::task::spawn_blocking(move || {
+        fe.check_cancelled().map_err(error)?;
+        f(&fe)
+    });
+    let result = tokio::select! {
+        result = &mut work => result,
+        _ = ct.cancelled() => {
+            // Only read-only children use this token. The worker itself
+            // observes cancellation directly before writes and dispatch.
+            commands.cancel();
+            work.await
+        }
+    };
+    match result {
+        Ok(Ok(result)) => result,
         Ok(Err(report)) => error_result(&report),
         Err(e) => error_result(&error(format!("internal error: {e}"))),
     }
 }
 
 /// `value` as one JSON text block.
-fn content(value: &impl Serialize) -> Result<Vec<ContentBlock>, Failure> {
+fn content(value: &impl Serialize) -> Result<CallToolResult, Failure> {
     let text = serde_json::to_string(value).map_err(|e| error(e.to_string()))?;
-    Ok(vec![ContentBlock::text(text)])
+    Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
 }
 
 /// `report`, then, when the snapshot asked for was not saved, an
@@ -619,12 +699,15 @@ fn content(value: &impl Serialize) -> Result<Vec<ContentBlock>, Failure> {
 fn with_snapshot_error(
     report: &impl Serialize,
     snapshot_error: Option<String>,
-) -> Result<Vec<ContentBlock>, Failure> {
-    let mut blocks = content(report)?;
+) -> Result<CallToolResult, Failure> {
+    let mut result = content(report)?;
     if let Some(e) = snapshot_error {
-        blocks.extend(content(&error(format!("snapshot not saved: {e}")))?);
+        result.is_error = Some(true);
+        result
+            .content
+            .extend(error_result(&error(format!("snapshot not saved: {e}"))).content);
     }
-    Ok(blocks)
+    Ok(result)
 }
 
 /// A failed call: `report` as JSON text, with `isError`.

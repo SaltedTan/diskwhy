@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use crate::account;
 use crate::apply::{self, Check, Policy};
+use crate::cancel::Cancel;
 use crate::detect::{self, DetectContext};
 use crate::detectors;
 use crate::docker;
@@ -53,6 +54,16 @@ pub trait Frontend {
     /// Shows `msg` as what is happening now; `None` clears it.
     fn status(&self, msg: Option<&str>) {
         let _ = msg;
+    }
+
+    /// Stop between phases, especially before starting a write.
+    fn check_cancelled(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// The request's cancellation token for read-only child commands.
+    fn command_cancel(&self) -> Option<&Cancel> {
+        None
     }
 
     /// A problem that does not stop the command. Paths in `msg` are already
@@ -137,6 +148,15 @@ pub fn detect_context(policy: &PolicyConfig) -> DetectContext {
     DetectContext::from_system().with_policy(policy)
 }
 
+fn request_context(policy: &PolicyConfig, fe: &dyn Frontend) -> Result<DetectContext> {
+    fe.check_cancelled()?;
+    let mut ctx = detect_context(policy);
+    if let Some(cancel) = fe.command_cancel() {
+        ctx.cancel = cancel.clone();
+    }
+    Ok(ctx)
+}
+
 /// Docker's figures now, from `GET /system/df` and `/info`.
 pub fn docker_now() -> Result<Arc<docker::Snapshot>> {
     let sock = doctor::docker_socket();
@@ -158,6 +178,7 @@ pub fn save_snapshot(snap: &Snapshot, fe: &dyn Frontend) -> Result<SavedSnapshot
     let dir = snapshot::default_dir().ok_or_else(|| {
         "cannot place snapshots: neither XDG_STATE_HOME nor HOME is an absolute path".to_string()
     })?;
+    fe.check_cancelled()?;
     let saved = snapshot::save(&dir, snap, now_secs())?;
     if let Some(e) = saved.prune_error {
         fe.warn(&format!("old snapshots not pruned: {e}"));
@@ -222,7 +243,7 @@ pub fn scan(req: &ScanRequest, fe: &dyn Frontend) -> Result<ScanOutcome> {
         detect::detect_into_with(
             &mut report,
             &result.tree,
-            &detect_context(&policy),
+            &request_context(&policy, fe)?,
             req.detectors.as_deref(),
             true,
         )
@@ -364,7 +385,7 @@ pub fn diff(req: &DiffRequest, fe: &dyn Frontend) -> Result<DiffOutcome> {
         detect::detect_into_with(
             &mut report,
             &result.tree,
-            &detect_context(&policy),
+            &request_context(&policy, fe)?,
             req.detectors.as_deref(),
             false,
         )
@@ -421,12 +442,15 @@ pub fn watch(req: &WatchRequest, fe: &dyn Frontend) -> Result<WatchReport> {
     let one_fs = !req.cross_filesystems;
     let window = Duration::from_secs(req.window_secs);
     let t0 = Instant::now();
+    let deadline = t0
+        .checked_add(window)
+        .ok_or_else(|| "watch duration is too large".to_string())?;
     let started_at = system::now_rfc3339();
     let mut start = watch_sample(req, one_fs, fe)?;
     start.snapshot.created_at = started_at;
     // The second walk starts the window after the first one started.
-    let deadline = t0 + window;
     while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        fe.check_cancelled()?;
         if left.is_zero() {
             break;
         }
@@ -437,6 +461,7 @@ pub fn watch(req: &WatchRequest, fe: &dyn Frontend) -> Result<WatchReport> {
         std::thread::sleep(left.min(Duration::from_secs(1)));
         fe.status(None);
     }
+    fe.check_cancelled()?;
     let elapsed_ms = t0.elapsed().as_millis().min(u64::MAX as u128) as u64;
     let end = watch_sample(req, one_fs, fe)?;
     let mut r = growth::watch(
@@ -541,7 +566,7 @@ pub fn explain(
     };
 
     let generated_at = system::now_rfc3339();
-    let ctx = detect_context(&policy);
+    let ctx = request_context(&policy, fe)?;
     let mut size = None;
     let is_docker = matches!(&place, Place::Docker(_));
     // A walk that could not read part of the path; a failed walk of a
@@ -827,7 +852,7 @@ pub fn plan(req: &PlanRequest, fe: &dyn Frontend) -> Result<PlanOutcome> {
     let result = fe
         .measure(&req.paths, one_fs, u64::MAX, &mounts)
         .map_err(|e| e.to_string())?;
-    let ctx = detect_context(&policy);
+    let ctx = request_context(&policy, fe)?;
     let (findings, _) = detect::run_with(
         &result.tree,
         &ctx,
@@ -892,13 +917,14 @@ pub fn survey(
     let result = fe
         .measure(&roots, plan.scan.one_filesystem, u64::MAX, &mounts)
         .map_err(|e| e.to_string())?;
-    let ctx = detect_context(config);
+    let ctx = request_context(config, fe)?;
     let (findings, _) = detect::run_with(
         &result.tree,
         &ctx,
         &detectors::registry(),
         plan.scan.detectors.as_deref(),
     );
+    fe.check_cancelled()?;
     fe.status(Some("checking guards…"));
     let checks = apply::evaluate(
         plan,

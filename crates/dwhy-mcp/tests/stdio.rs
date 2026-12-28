@@ -3,8 +3,11 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -63,6 +66,15 @@ impl Home {
     fn snapshots(&self) -> PathBuf {
         self.base.join("state/diskwhy/snapshots")
     }
+    fn socket(&self) -> PathBuf {
+        self.base.join("engine.sock")
+    }
+    fn fake_engine(&self) -> UnixListener {
+        fs::create_dir_all(self.home().join("containers").join("a".repeat(64))).unwrap();
+        let listener = UnixListener::bind(self.socket()).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        listener
+    }
     fn write_policy(&self, text: &str) {
         let dir = self.base.join("config/diskwhy");
         fs::create_dir_all(&dir).unwrap();
@@ -79,7 +91,7 @@ impl Home {
             .env("PATH", self.base.join("bin"))
             .env("XDG_STATE_HOME", self.base.join("state"))
             .env("XDG_CONFIG_HOME", self.base.join("config"))
-            .env("DOCKER_HOST", "unix:///nonexistent")
+            .env("DOCKER_HOST", format!("unix://{}", self.socket().display()))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -160,12 +172,24 @@ impl Mcp {
         stdin.flush().unwrap();
     }
 
-    /// Sends a request and returns its response. Every line on stdout must
-    /// be a JSON-RPC message.
-    fn request(&mut self, method: &str, params: Value) -> Value {
+    fn start(&mut self, method: &str, params: Value) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        id
+    }
+
+    fn cancel(&mut self, id: u64) {
+        self.send(&json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": id}}));
+        // The notification has been processed before this request.
+        let ping = self.request("ping", json!({}));
+        assert!(ping["result"].is_object(), "{ping}");
+    }
+
+    /// Sends a request and returns its response. Every line on stdout must
+    /// be a JSON-RPC message.
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.start(method, params);
         loop {
             let mut line = String::new();
             let n = self.stdout.read_line(&mut line).unwrap();
@@ -205,11 +229,180 @@ impl Mcp {
     }
 }
 
+/// Hold the docker-logs detector at GET /info until the test drops the stream.
+fn hold_detector(listener: &UnixListener) -> UnixStream {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let socket = loop {
+        match listener.accept() {
+            Ok((s, _)) => break s,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("waiting for detector: {e}"),
+        }
+    };
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(&socket).read_line(&mut line).unwrap();
+    assert!(line.starts_with("GET /info "), "{line:?}");
+    socket
+}
+
 impl Drop for Mcp {
     fn drop(&mut self) {
         // EOF on stdin ends the session.
         drop(self.stdin.take());
         let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn cancelling_during_apply_survey_and_while_queued_starts_no_removal() {
+    let h = Home::new();
+    let mut mcp = h.server(&[]);
+    let plan = mcp
+        .call("plan", json!({"detectors": ["user-cache", "docker-logs"]}))
+        .ok()
+        .clone();
+    assert_eq!(
+        plan["items"][0]["finding"]["path"],
+        h.pip().to_str().unwrap()
+    );
+    let engine = h.fake_engine();
+    let first = mcp.start(
+        "tools/call",
+        json!({"name": "apply", "arguments": {"plan": plan}}),
+    );
+    let held = hold_detector(&engine);
+    let queued = mcp.start(
+        "tools/call",
+        json!({"name": "apply", "arguments": {"plan": plan, "dry_run": true}}),
+    );
+    mcp.cancel(queued);
+    mcp.cancel(first);
+    drop(held);
+
+    // Wait for the apply lock through another call that needs no daemon.
+    let mut local = plan;
+    local["scan"]["detectors"] = json!(["user-cache"]);
+    mcp.call("apply", json!({"plan": local, "dry_run": true}))
+        .ok();
+    assert_eq!(
+        engine.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert!(h.pip().exists());
+    assert!(!h.audit().exists());
+}
+
+#[test]
+fn cancelling_after_dispatch_finishes_that_command_and_skips_the_next_item() {
+    let h = Home::new();
+    let cargo = h.base.join("bin/cargo");
+    fs::write(
+        &cargo,
+        r#"#!/bin/sh
+: > "$HOME/started"
+i=0
+while [ ! -f "$HOME/release" ]; do
+    i=$((i+1))
+    [ "$i" -lt 500 ] || exit 1
+    /bin/sleep 0.01
+done
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut mcp = h.server(&["--max-tier", "rebuildable"]);
+    let plan = plan_all(&mut mcp, &h);
+    let id = mcp.start(
+        "tools/call",
+        json!({"name": "apply", "arguments": {"plan": plan}}),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !h.home().join("started").exists() {
+        assert!(Instant::now() < deadline, "fake cargo did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    mcp.cancel(id);
+    fs::write(h.home().join("release"), "").unwrap();
+    mcp.call("apply", json!({"plan": plan, "dry_run": true}))
+        .ok();
+    let records = audit_records(&h);
+    assert!(
+        records
+            .iter()
+            .any(|r| r["detector"] == "cargo-target" && r["outcome"] == "removed"),
+        "{records:?}"
+    );
+    assert!(
+        records.iter().any(|r| r["detector"] == "user-cache"
+            && r["outcome"] == "skipped"
+            && r["detail"] == dwhy_core::apply::NOT_RUN_STOPPED),
+        "{records:?}"
+    );
+    assert!(h.pip().exists());
+}
+
+#[test]
+fn cancelling_during_detection_skips_requested_snapshot() {
+    let h = Home::new();
+    let engine = h.fake_engine();
+    let mut mcp = h.server(&[]);
+    let id = mcp.start(
+        "tools/call",
+        json!({"name": "scan", "arguments": {"detectors": ["docker-logs"], "snapshot": true}}),
+    );
+    let held = hold_detector(&engine);
+    mcp.cancel(id);
+    drop(held);
+    drop(mcp); // Wait for blocking workers before inspecting the state directory.
+    assert!(!h.snapshots().exists());
+}
+
+#[test]
+fn snapshot_failure_marks_scan_and_diff_as_errors_and_keeps_the_report() {
+    let h = Home::new();
+    let mut mcp = h.server(&[]);
+    let args = json!({"no_detectors": true, "snapshot": true});
+    mcp.call("scan", args.clone()).ok();
+    let saved = fs::read_dir(h.snapshots())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let since = h.base.join("since.json.gz");
+    fs::rename(saved, &since).unwrap();
+    fs::remove_dir(h.snapshots()).unwrap();
+    fs::write(h.snapshots(), "file in place of directory").unwrap();
+    for (call, field) in [
+        (mcp.call("scan", args), "scan"),
+        (
+            mcp.call(
+                "diff",
+                json!({"since": since, "no_detectors": true, "snapshot": true}),
+            ),
+            "since",
+        ),
+    ] {
+        assert!(call.is_error, "{:?}", call.blocks);
+        assert_eq!(call.blocks.len(), 2);
+        let report = &call.blocks[0];
+        assert_eq!(report["schema"], "diskwhy/v1");
+        assert!(report[field].is_object(), "{report}");
+        assert!(report.get("snapshot").is_none());
+        let error = &call.blocks[1];
+        assert_eq!(error["schema"], "diskwhy/v1");
+        assert_eq!(error["exit_code"], 1);
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("snapshot not saved")
+        );
     }
 }
 
@@ -402,6 +595,16 @@ fn scan_explain_diff_watch_and_plan() {
     assert_eq!(r["docker_compared"], false, "{r}");
     let called = mcp.call("watch", json!({"duration": "0s"}));
     assert_eq!(called.err()["kind"], "usage");
+    let called = mcp.call(
+        "watch",
+        json!({"duration": "9223372036854775807s", "no_docker": true}),
+    );
+    assert!(
+        called.err()["message"]
+            .as_str()
+            .unwrap()
+            .contains("duration is too large")
+    );
 
     // Plan by goal; nothing is written.
     let called = mcp.call(
@@ -516,6 +719,14 @@ fn a_rebuildable_server_never_removes_review_items_and_policy_lowers_it() {
         json!({"paths": [h.root()], "detectors": ["cargo-target"]}),
     );
     assert_eq!(called.err()["kind"], "error");
+    let called = mcp.call("watch", json!({"duration": "1s", "no_docker": true}));
+    assert_eq!(called.err()["kind"], "error");
+    assert!(
+        called.err()["message"]
+            .as_str()
+            .unwrap()
+            .contains("policy.toml")
+    );
     assert!(h.pip().exists() && h.target().exists() && h.scratch().exists());
     assert!(!h.audit().exists());
 
