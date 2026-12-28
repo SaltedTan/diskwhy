@@ -208,7 +208,7 @@ fn open_parent<'a>(path: &Path, names: &[&'a OsStr]) -> Result<(OwnedFd, &'a OsS
         so_far.push(n);
         fd = rustix::fs::openat(&fd, *n, flags, Mode::empty()).map_err(|e| match e {
             Errno::LOOP | Errno::NOTDIR => format!(
-                "{} is a symlink or not a directory; symlinks are never followed (removing {})",
+                "{} is a symlink or not a directory; symlinks are never followed (opening {})",
                 so_far.display(),
                 path.display()
             ),
@@ -261,7 +261,7 @@ fn same_inode(fd: &impl AsFd, st: &Stat, path: &Path) -> Result<(), String> {
     let now = rustix::fs::fstat(fd).map_err(|e| at(path, "cannot stat", e))?;
     if (now.st_dev, now.st_ino, now.st_uid) != (st.st_dev, st.st_ino, st.st_uid) {
         return Err(format!(
-            "{} changed while it was being removed; stopped",
+            "{} changed while it was being checked; stopped",
             path.display()
         ));
     }

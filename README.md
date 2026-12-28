@@ -37,10 +37,11 @@ A plain `du` browser (`gdu`, `ncdu`) shows what is big right now, not what is gr
 
 ### Prebuilt static binaries (Linux x86_64 and aarch64)
 
-Download the archive for your architecture (`x86_64-unknown-linux-musl` or `aarch64-unknown-linux-musl`) from GitHub Releases, verify `SHA256SUMS`, and install `dwhy` (and optionally `dwhy-mcp` and `skills/diskwhy/SKILL.md`):
+Download the archive for your architecture (`x86_64-unknown-linux-musl` or `aarch64-unknown-linux-musl`) from GitHub Releases, verify `SHA256SUMS`, and install `dwhy` (and optionally `dwhy-mcp` and `skills/diskwhy/SKILL.md`).
+
+This example is for x86_64 Linux. Set `VERSION` to the release tag, and on aarch64 change `x86_64` to `aarch64` in `root`. The last `install` line adds the MCP server; leave it out if you only want `dwhy`.
 
 ```sh
-# Example for x86_64 Linux (replace VERSION with the release tag)
 (
   set -e
   VERSION=v0.2.0
@@ -52,11 +53,11 @@ Download the archive for your architecture (`x86_64-unknown-linux-musl` or `aarc
   awk -v file="$archive" '$2 == file { print $1 "  " file }' SHA256SUMS | sha256sum -c -
   tar -xzf "$archive"
   install -Dm 0755 "$root/dwhy" ~/.local/bin/dwhy
-  # Optional MCP server
   install -Dm 0755 "$root/dwhy-mcp" ~/.local/bin/dwhy-mcp
-  # Optionally copy "$root/skills/diskwhy/" into your agent's skills directory
 )
 ```
+
+The agent skill is in `skills/diskwhy/` inside the extracted directory. To use it, copy that directory into your agent's skills directory.
 
 ### Cargo (`cargo install`)
 
