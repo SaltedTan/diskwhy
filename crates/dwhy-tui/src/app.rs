@@ -547,12 +547,6 @@ impl App {
         }
         let last = b.rows.len().saturating_sub(1);
         match key.code {
-            KeyCode::Up | KeyCode::Char('k') => b.selected = b.selected.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => b.selected = (b.selected + 1).min(last),
-            KeyCode::PageUp => b.selected = b.selected.saturating_sub(page),
-            KeyCode::PageDown => b.selected = (b.selected + page).min(last),
-            KeyCode::Home | KeyCode::Char('g') => b.selected = 0,
-            KeyCode::End | KeyCode::Char('G') => b.selected = last,
             KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => b.descend(mode),
             KeyCode::Backspace | KeyCode::Left | KeyCode::Char('h') => b.ascend(mode),
             KeyCode::Char('a') => {
@@ -562,7 +556,10 @@ impl App {
                 };
                 b.resort(self.mode);
             }
-            _ => {}
+            code => {
+                scroll_lines(&mut b.selected, code, page);
+                b.selected = b.selected.min(last);
+            }
         }
         false
     }
@@ -796,17 +793,14 @@ impl Browser {
                 }
             }
             code if l.shown.is_empty() => scroll_lines(&mut l.offset, code, page),
-            KeyCode::Up | KeyCode::Char('k') => l.selected = l.selected.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => l.selected = (l.selected + 1).min(last),
-            KeyCode::PageUp => l.selected = l.selected.saturating_sub(page),
-            KeyCode::PageDown => l.selected = (l.selected + page).min(last),
-            KeyCode::Home | KeyCode::Char('g') => l.selected = 0,
-            KeyCode::End | KeyCode::Char('G') => l.selected = last,
             KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') if viewport > 0 => {
                 l.scroll = 0;
                 self.view = View::Detail;
             }
-            _ => {}
+            code => {
+                scroll_lines(&mut l.selected, code, page);
+                l.selected = l.selected.min(last);
+            }
         }
         Effect::None
     }

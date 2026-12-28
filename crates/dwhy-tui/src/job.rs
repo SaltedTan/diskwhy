@@ -11,7 +11,6 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use dwhy_core::account;
 use dwhy_core::apply::{self, Audit, Policy};
@@ -20,6 +19,7 @@ use dwhy_core::detect::{self, DetectContext};
 use dwhy_core::growth;
 use dwhy_core::guard::Processes;
 use dwhy_core::mounts::MountTable;
+pub use dwhy_core::ops::now_secs as now;
 use dwhy_core::plan::{self, Selection};
 use dwhy_core::policy::PolicyConfig;
 use dwhy_core::report::{
@@ -201,23 +201,17 @@ enum ScanFailed {
 impl ScanFailed {
     /// Sorts a failure to look up one of `roots`.
     fn from_scan(error: scan::ScanError, roots: &[PathBuf]) -> ScanFailed {
-        match error {
+        match &error {
             scan::ScanError::Root { path, source }
                 if matches!(
                     source.kind(),
                     io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
                 ) =>
             {
-                let message = scan::ScanError::Root {
-                    path: path.clone(),
-                    source,
-                }
-                .to_string();
-                let rest = roots.iter().filter(|r| **r != path).cloned().collect();
                 ScanFailed::MissingRoot {
-                    path,
-                    rest,
-                    message,
+                    path: path.clone(),
+                    rest: roots.iter().filter(|r| *r != path).cloned().collect(),
+                    message: error.to_string(),
                 }
             }
             error => ScanFailed::Other(error.to_string()),
@@ -800,13 +794,6 @@ pub fn write_plan(path: &Path, plan: &Plan) -> Result<(), WriteError> {
         .map_err(WriteError::Incomplete)
 }
 
-/// Seconds since the epoch.
-pub fn now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
-}
-
 fn coverage_marks(result: &ScanResult) -> HashMap<NodeId, Mark> {
     let tree = &result.tree;
     let mut marks = HashMap::<NodeId, Mark>::new();
@@ -974,7 +961,6 @@ mod tests {
         result.errors.pop();
 
         // Errors past the recorded ones could be anywhere.
-        result.error_count = 2;
         let why = not_covered(&result, &root.join("fine/target")).unwrap();
         assert!(why.contains("not all recorded"), "{why}");
     }

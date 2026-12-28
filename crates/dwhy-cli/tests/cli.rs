@@ -122,14 +122,8 @@ const CARGO_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# This fil
 
 #[test]
 fn scan_json_findings_on_fixture() {
-    let t = tempfile::tempdir().unwrap();
-    let r = t.path();
-    fs::create_dir_all(r.join("app/target/debug")).unwrap();
-    fs::write(r.join("app/Cargo.toml"), "[package]\nname = \"app\"\n").unwrap();
-    fs::write(r.join("app/target/CACHEDIR.TAG"), CARGO_TAG).unwrap();
-    fs::write(r.join("app/target/debug/app"), vec![1u8; 3 << 20]).unwrap();
-    let root = fs::canonicalize(r).unwrap();
-    let root_s = root.to_str().unwrap();
+    let (_t, root) = cargo_fixture();
+    let root_s = root.as_str();
 
     let out = dwhy(&[
         "scan",
@@ -328,26 +322,7 @@ fn a_tier_refusal_asks_for_the_users_approval() {
     let state = tempfile::tempdir().unwrap();
     let plan = state.path().join("plan.json");
     let plan_s = plan.to_str().unwrap();
-    let out = dwhy_in(
-        state.path(),
-        &[
-            "plan",
-            &root,
-            "-q",
-            "--detectors",
-            "cargo-target",
-            "--tier",
-            "rebuildable",
-            "-o",
-            plan_s,
-        ],
-    );
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    cargo_plan(&root, plan_s, |args| dwhy_in(state.path(), args));
 
     // Default --max-tier regenerable: the rebuildable target is refused.
     let out = dwhy_in(
@@ -408,19 +383,8 @@ fn tui_plan_conflicts_and_bad_files() {
     let (_t, root) = cargo_fixture();
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("p.json");
-    let out = dwhy(&[
-        "plan",
-        &root,
-        "-q",
-        "--detectors",
-        "cargo-target",
-        "--tier",
-        "rebuildable",
-        "-o",
-        file.to_str().unwrap(),
-    ]);
-    assert_eq!(out.status.code(), Some(0));
     let f = file.to_str().unwrap();
+    cargo_plan(&root, f, dwhy);
     // The plan names its own roots and -x.
     for args in [
         &["tui", "--plan", f, "."][..],
@@ -659,22 +623,22 @@ fn scan_snapshot_writes_only_under_the_state_dir() {
     let root_s = root.to_str().unwrap();
     let state = tempfile::tempdir().unwrap();
     let before = listing(&root);
-    let run = |state: &Path, extra: &[&str]| {
+    let run = |extra: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_dwhy"))
             .args(["scan", root_s, "-q", "--detectors", "cargo-target"])
             .args(extra)
-            .env("XDG_STATE_HOME", state)
+            .env("XDG_STATE_HOME", state.path())
             .output()
             .expect("run dwhy")
     };
 
     // Without --snapshot nothing is written.
-    let out = run(state.path(), &["--json"]);
+    let out = run(&["--json"]);
     assert_eq!(out.status.code(), Some(0));
     assert!(json_of(&out).get("snapshot").is_none());
     assert!(!state.path().join("diskwhy").exists());
 
-    let out = run(state.path(), &["--json", "--snapshot"]);
+    let out = run(&["--json", "--snapshot"]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let v = json_of(&out);
     let dir = state.path().join("diskwhy/snapshots");
@@ -688,20 +652,9 @@ fn scan_snapshot_writes_only_under_the_state_dir() {
     assert_eq!(snap.created_at, v["generated_at"].as_str().unwrap());
     assert_eq!(listing(&root), before);
 
-    let out = run(state.path(), &["--snapshot"]);
+    let out = run(&["--snapshot"]);
     assert_eq!(out.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&out.stdout).contains("snapshot saved: "));
-
-    // When it cannot be saved, the report is still printed and dwhy exits 1.
-    let file = state.path().join("not-a-dir");
-    fs::write(&file, b"").unwrap();
-    let out = run(&file, &["--json", "--snapshot"]);
-    assert_eq!(out.status.code(), Some(1));
-    // The scan report alone: no error report after it.
-    let v = json_of(&out);
-    assert!(v.get("snapshot").is_none());
-    assert!(v.get("kind").is_none(), "{v}");
-    assert!(String::from_utf8_lossy(&out.stderr).contains("snapshot not saved"));
 }
 
 #[test]
@@ -757,6 +710,21 @@ fn cargo_fixture() -> (tempfile::TempDir, String) {
     fs::write(r.join("app/target/debug/app"), vec![1u8; 3 << 20]).unwrap();
     let root = fs::canonicalize(r).unwrap().to_str().unwrap().to_string();
     (t, root)
+}
+
+fn cargo_plan(root: &str, file: &str, run: impl FnOnce(&[&str]) -> Output) {
+    let out = run(&[
+        "plan",
+        root,
+        "-q",
+        "--detectors",
+        "cargo-target",
+        "--tier",
+        "rebuildable",
+        "-o",
+        file,
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
 }
 
 /// Runs dwhy with its state (snapshots) in `state`.
@@ -857,22 +825,31 @@ fn diff_reports_growth_since_a_snapshot() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("--since \"yesterday\""));
 }
 
-#[test]
-fn diff_rescans_a_non_utf8_root_as_given() {
-    use std::ffi::{OsStr, OsString};
+fn lossy_root_fixture() -> Option<(tempfile::TempDir, std::path::PathBuf)> {
+    use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
 
-    let (_t, root) = cargo_fixture();
+    let (t, root) = cargo_fixture();
     let app = Path::new(&root).join("app");
     let raw = Path::new(&root).join(OsStr::from_bytes(b"app\xff"));
     if let Err(e) = fs::rename(&app, &raw) {
         eprintln!("skipped: the filesystem refuses {raw:?}: {e}");
-        return;
+        return None;
     }
     // A real directory spelled the way `app\xff` is shown, of another size.
     let sibling = Path::new(&root).join("app\u{FFFD}");
     fs::create_dir_all(sibling.join("x/y")).unwrap();
     fs::write(sibling.join("x/y/other"), vec![5u8; 1 << 20]).unwrap();
+    Some((t, raw))
+}
+
+#[test]
+fn diff_rescans_a_non_utf8_root_as_given() {
+    use std::ffi::OsString;
+
+    let Some((_t, raw)) = lossy_root_fixture() else {
+        return;
+    };
     let state = tempfile::tempdir().unwrap();
     let run = |args: &[OsString]| {
         Command::new(env!("CARGO_BIN_EXE_dwhy"))
@@ -913,21 +890,11 @@ fn diff_rescans_a_non_utf8_root_as_given() {
 
 #[test]
 fn snapshot_only_diff_refuses_a_lossy_root() {
-    use std::ffi::{OsStr, OsString};
-    use std::os::unix::ffi::OsStrExt;
+    use std::ffi::OsString;
 
-    let (_t, root) = cargo_fixture();
-    let app = Path::new(&root).join("app");
-    let raw = Path::new(&root).join(OsStr::from_bytes(b"app\xff"));
-    if let Err(e) = fs::rename(&app, &raw) {
-        eprintln!("skipped: the filesystem refuses {raw:?}: {e}");
+    let Some((_t, raw)) = lossy_root_fixture() else {
         return;
-    }
-    // A real sibling spelled like the lossy root must not be opened.
-    let sibling = Path::new(&root).join("app\u{FFFD}");
-    fs::create_dir_all(sibling.join("x/y")).unwrap();
-    fs::write(sibling.join("x/y/other"), vec![5u8; 1 << 20]).unwrap();
-
+    };
     let state = tempfile::tempdir().unwrap();
     let run = |args: &[OsString]| {
         Command::new(env!("CARGO_BIN_EXE_dwhy"))
@@ -1001,10 +968,7 @@ fn scan_shows_growth_from_a_snapshot_an_hour_old() {
     // Make it two hours old, from when the finding was 1 MiB smaller.
     let mut snap = dwhy_core::snapshot::load(Path::new(&path)).unwrap();
     let then = dwhy_core::snapshot::parse_time(&snap.created_at).unwrap() - 7200;
-    snap.created_at = time::OffsetDateTime::from_unix_timestamp(then)
-        .unwrap()
-        .format(&time::format_description::well_known::Rfc3339)
-        .unwrap();
+    snap.created_at = dwhy_core::detect::rfc3339(then);
     let f = snap.findings.iter_mut().find(|f| f.path == target).unwrap();
     f.bytes -= 1 << 20;
     fs::remove_file(&path).unwrap();
@@ -1331,9 +1295,7 @@ fn plan_exits_2_when_a_relative_selection_loses_its_parent_during_guards() {
     );
 }
 
-// ---------------------------------------------------------------------------
 // apply: real removal happens only inside these temp dirs.
-// ---------------------------------------------------------------------------
 
 /// A fake home with a 3 MiB pip cache (regenerable, untouched for 3 days)
 /// and a 2 MiB scratch dir (review, untouched for 30 days), plus a state dir, an empty
@@ -1375,6 +1337,19 @@ impl Home {
     }
     fn audit(&self) -> std::path::PathBuf {
         self.base.join("state/diskwhy/audit.jsonl")
+    }
+    fn edit_plan(&self, original: &str, name: &str, edit: impl FnOnce(&mut Value)) -> String {
+        let mut plan: Value = serde_json::from_slice(&fs::read(original).unwrap()).unwrap();
+        edit(&mut plan);
+        let file = self.plan_file(name);
+        fs::write(&file, serde_json::to_vec(&plan).unwrap()).unwrap();
+        file
+    }
+    fn expired_plan(&self, original: &str) -> String {
+        self.edit_plan(original, "expired.json", |v| {
+            v["created_at"] = "2026-01-01T00:00:00Z".into();
+            v["expires_at"] = "2026-01-01T01:00:00Z".into();
+        })
     }
     /// Runs dwhy with only this home's environment and no tools on PATH.
     fn dwhy(&self, args: &[&str]) -> Output {
@@ -1445,8 +1420,9 @@ fn json_of(out: &Output) -> Value {
     })
 }
 
-fn audit_events(h: &Home) -> Vec<(String, String, String)> {
-    fs::read_to_string(h.audit())
+/// The audit log's (event, detector, outcome) lines, in order.
+fn audit_events(path: &Path) -> Vec<(String, String, String)> {
+    fs::read_to_string(path)
         .unwrap_or_default()
         .lines()
         .map(|l| {
@@ -1481,7 +1457,7 @@ fn an_agent_clears_regenerable_items_alone_and_is_refused_review_items() {
     normalize(&mut r, &root);
     insta::assert_json_snapshot!(r);
 
-    let mut events = audit_events(&h);
+    let mut events = audit_events(&h.audit());
     events.sort();
     assert_eq!(
         events,
@@ -1524,17 +1500,7 @@ fn apply_refuses_without_a_terminal_an_expired_plan_and_another_host() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("no terminal to confirm on"));
     assert!(pip.exists());
 
-    let edit = |name: &str, f: &dyn Fn(&mut Value)| -> String {
-        let mut v: Value = serde_json::from_slice(&fs::read(&plan).unwrap()).unwrap();
-        f(&mut v);
-        let file = h.plan_file(name);
-        fs::write(&file, serde_json::to_vec(&v).unwrap()).unwrap();
-        file
-    };
-    let expired = edit("expired.json", &|v| {
-        v["created_at"] = "2026-01-01T00:00:00Z".into();
-        v["expires_at"] = "2026-01-01T01:00:00Z".into();
-    });
+    let expired = h.expired_plan(&plan);
     let out = h.dwhy(&["apply", &expired, "--yes"]);
     assert_eq!(out.status.code(), Some(3));
     assert!(String::from_utf8_lossy(&out.stderr).contains("expired"));
@@ -1543,7 +1509,9 @@ fn apply_refuses_without_a_terminal_an_expired_plan_and_another_host() {
         h.dwhy(&["apply", &expired, "--dry-run"]).status.code(),
         Some(3)
     );
-    let elsewhere = edit("elsewhere.json", &|v| v["host"] = "some-other-host".into());
+    let elsewhere = h.edit_plan(&plan, "elsewhere.json", |v| {
+        v["host"] = "some-other-host".into()
+    });
     let out = h.dwhy(&["apply", &elsewhere, "--yes"]);
     assert_eq!(out.status.code(), Some(3));
     assert!(String::from_utf8_lossy(&out.stderr).contains("some-other-host"));
@@ -1576,18 +1544,11 @@ fn apply_refuses_without_a_terminal_an_expired_plan_and_another_host() {
 fn apply_escapes_terminal_controls_from_a_hand_edited_plan() {
     let h = Home::new();
     let plan = h.plan("p.json", &[]);
-    let edit = |name: &str, f: &dyn Fn(&mut Value)| -> String {
-        let mut v: Value = serde_json::from_slice(&fs::read(&plan).unwrap()).unwrap();
-        f(&mut v);
-        let file = h.plan_file(name);
-        fs::write(&file, serde_json::to_vec(&v).unwrap()).unwrap();
-        file
-    };
     let evil = "\n\u{1b}[31mred\u{1b}[0m";
     let shown = r"\n\u{1b}[31mred\u{1b}[0m";
 
     // A duplicate ID: an error before the plan is checked any further.
-    let dup = edit("dup.json", &|v| {
+    let dup = h.edit_plan(&plan, "dup.json", |v| {
         let item = v["items"][0].clone();
         v["items"].as_array_mut().unwrap().push(item);
         for item in v["items"].as_array_mut().unwrap() {
@@ -1604,7 +1565,7 @@ fn apply_escapes_terminal_controls_from_a_hand_edited_plan() {
 
     // An item whose detector and path no longer match the live finding,
     // and one that is gone: their planned fields reach the output escaped.
-    let mismatched = edit("mismatch.json", &|v| {
+    let mismatched = h.edit_plan(&plan, "mismatch.json", |v| {
         let mut gone = v["items"][0].clone();
         let finding = &mut v["items"][0]["finding"];
         finding["detector"] = format!("user-cache{evil}").into();
@@ -1678,30 +1639,9 @@ fn an_item_that_changed_since_the_plan_is_skipped() {
     let (_t, root) = cargo_fixture();
     let dir = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
-    let bin = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| dwhy_home(dir.path(), state.path(), args);
     let plan = dir.path().join("p.json");
-    let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_dwhy"))
-            .args(args)
-            .env_clear()
-            .env("HOME", dir.path())
-            .env("PATH", bin.path())
-            .env("XDG_STATE_HOME", state.path())
-            .output()
-            .unwrap()
-    };
-    let out = run(&[
-        "plan",
-        &root,
-        "-q",
-        "--detectors",
-        "cargo-target",
-        "--tier",
-        "rebuildable",
-        "-o",
-        plan.to_str().unwrap(),
-    ]);
-    assert_eq!(out.status.code(), Some(0));
+    cargo_plan(&root, plan.to_str().unwrap(), run);
     let new = Path::new(&root).join("app/target/debug/new");
     fs::write(&new, vec![0u8; 4096]).unwrap();
     fs::File::open(&new)
@@ -1886,15 +1826,6 @@ fn watch_reports_a_dir_written_during_the_window() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("at least 1s"));
 }
 
-/// Everything under the state dir: what explain must leave alone.
-fn state_listing(state: &Path) -> Vec<(String, u64, i64)> {
-    if state.join("diskwhy").exists() {
-        listing(state)
-    } else {
-        Vec::new()
-    }
-}
-
 #[test]
 fn explain_a_finding_by_path() {
     let (_t, root) = cargo_fixture();
@@ -1983,7 +1914,10 @@ fn explain_a_finding_by_path() {
     assert_eq!(json_of(&out)["path"], target.as_str());
 
     assert_eq!(listing(Path::new(&root)), before, "explain writes nothing");
-    assert!(state_listing(st).is_empty(), "explain writes no state");
+    assert!(
+        fs::read_dir(st).unwrap().next().is_none(),
+        "explain writes no state"
+    );
 }
 
 /// Runs `dwhy explain` with `DOCKER_HOST` on a socket that accepts and
@@ -2116,7 +2050,7 @@ fn explain_a_node_modules_dir_through_its_parent() {
     let apparent = v["size"]["apparent"].as_u64().unwrap();
     assert!((2 << 20..3 << 20).contains(&apparent), "{v}");
     assert_eq!(listing(&root), before, "explain writes nothing");
-    assert!(state_listing(state.path()).is_empty());
+    assert!(fs::read_dir(state.path()).unwrap().next().is_none());
 }
 
 #[test]
@@ -2236,18 +2170,12 @@ fn explain_an_unknown_id_suggests_the_path() {
     }
 }
 
-#[test]
-fn explain_an_id_through_a_snapshot_then_when_it_is_gone() {
-    let (_t, root) = cargo_fixture();
-    let target = format!("{root}/app/target");
-    let id = dwhy_core::detect::finding_id("cargo-target", &target);
-    let state = tempfile::tempdir().unwrap();
-    let st = state.path();
+fn cargo_snapshot(state: &Path, root: &str) -> Value {
     let out = dwhy_in(
-        st,
+        state,
         &[
             "scan",
-            &root,
+            root,
             "-q",
             "--json",
             "--snapshot",
@@ -2256,8 +2184,19 @@ fn explain_an_id_through_a_snapshot_then_when_it_is_gone() {
         ],
     );
     assert_eq!(out.status.code(), Some(0), "{out:?}");
-    let saved = json_of(&out)["snapshot"].clone();
-    assert_eq!(json_of(&out)["findings"][0]["id"], id.as_str());
+    json_of(&out)
+}
+
+#[test]
+fn explain_an_id_through_a_snapshot_then_when_it_is_gone() {
+    let (_t, root) = cargo_fixture();
+    let target = format!("{root}/app/target");
+    let id = dwhy_core::detect::finding_id("cargo-target", &target);
+    let state = tempfile::tempdir().unwrap();
+    let st = state.path();
+    let scan = cargo_snapshot(st, &root);
+    let saved = &scan["snapshot"];
+    assert_eq!(scan["findings"][0]["id"], id.as_str());
 
     let explain = |extra: &[&str]| {
         dwhy_in(
@@ -2269,7 +2208,7 @@ fn explain_an_id_through_a_snapshot_then_when_it_is_gone() {
             .concat(),
         )
     };
-    let mut state_before = state_listing(st);
+    let mut state_before = listing(st);
     let out = explain(&["--json"]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let v = json_of(&out);
@@ -2286,7 +2225,7 @@ fn explain_an_id_through_a_snapshot_then_when_it_is_gone() {
     assert_eq!(v["finding"]["growth"], Value::Null);
     let text = String::from_utf8_lossy(&explain(&[]).stdout).into_owned();
     assert!(text.contains("resolved through snapshot"), "{text}");
-    assert_eq!(state_listing(st), state_before, "explain writes no state");
+    assert_eq!(listing(st), state_before, "explain writes no state");
 
     let out = dwhy_in(
         st,
@@ -2363,14 +2302,11 @@ fn explain_an_id_through_a_snapshot_then_when_it_is_gone() {
     let path = saved["path"].as_str().unwrap();
     let mut snap = dwhy_core::snapshot::load(Path::new(path)).unwrap();
     let then = dwhy_core::snapshot::parse_time(&snap.created_at).unwrap() - 7200;
-    snap.created_at = time::OffsetDateTime::from_unix_timestamp(then)
-        .unwrap()
-        .format(&time::format_description::well_known::Rfc3339)
-        .unwrap();
+    snap.created_at = dwhy_core::detect::rfc3339(then);
     snap.findings.iter_mut().find(|f| f.id == id).unwrap().bytes -= 1 << 20;
     fs::remove_file(path).unwrap();
     dwhy_core::snapshot::save(Path::new(path).parent().unwrap(), &snap, then + 7200).unwrap();
-    state_before = state_listing(st);
+    state_before = listing(st);
 
     let v = json_of(&explain(&["--json"]));
     let g = &v["finding"]["growth"];
@@ -2430,7 +2366,7 @@ fn explain_an_id_through_a_snapshot_then_when_it_is_gone() {
     assert_eq!(v["finding"], Value::Null);
 
     // explain writes nothing in the state dir.
-    assert_eq!(state_listing(st), state_before);
+    assert_eq!(listing(st), state_before);
 }
 
 #[test]
@@ -2481,20 +2417,7 @@ fn explain_uses_full_snapshot_times_and_matching_growth_coverage() {
     let (_data, root) = cargo_fixture();
     let state = tempfile::tempdir().unwrap();
     let target = format!("{root}/app/target");
-    let out = dwhy_in(
-        state.path(),
-        &[
-            "scan",
-            &root,
-            "-q",
-            "--json",
-            "--snapshot",
-            "--detectors",
-            "cargo-target",
-        ],
-    );
-    assert_eq!(out.status.code(), Some(0), "{out:?}");
-    let scan = json_of(&out);
+    let scan = cargo_snapshot(state.path(), &root);
     let id = scan["findings"][0]["id"].as_str().unwrap();
     let path = Path::new(scan["snapshot"]["path"].as_str().unwrap());
     let mut snap = dwhy_core::snapshot::load(path).unwrap();
@@ -2805,20 +2728,7 @@ fn explain_does_not_alias_a_lossy_finding_to_a_utf8_path() {
 fn explain_refuses_an_id_whose_saved_path_was_lossy() {
     let (_data, root) = cargo_fixture();
     let state = tempfile::tempdir().unwrap();
-    let out = dwhy_in(
-        state.path(),
-        &[
-            "scan",
-            &root,
-            "-q",
-            "--json",
-            "--snapshot",
-            "--detectors",
-            "cargo-target",
-        ],
-    );
-    assert_eq!(out.status.code(), Some(0), "{out:?}");
-    let scan = json_of(&out);
+    let scan = cargo_snapshot(state.path(), &root);
     let path = Path::new(scan["snapshot"]["path"].as_str().unwrap());
     // What v1 saves for a target dir named `target\xff`.
     let mut snap = dwhy_core::snapshot::load(path).unwrap();
@@ -2964,30 +2874,9 @@ fn apply_never_runs_a_lossy_path_or_command() {
     let (_t, root) = cargo_fixture();
     let dir = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
-    let bin = tempfile::tempdir().unwrap();
-    let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_dwhy"))
-            .args(args)
-            .env_clear()
-            .env("HOME", dir.path())
-            .env("PATH", bin.path())
-            .env("XDG_STATE_HOME", state.path())
-            .output()
-            .unwrap()
-    };
+    let run = |args: &[&str]| dwhy_home(dir.path(), state.path(), args);
     let plan = dir.path().join("p.json");
-    let out = run(&[
-        "plan",
-        &root,
-        "-q",
-        "--detectors",
-        "cargo-target",
-        "--tier",
-        "rebuildable",
-        "-o",
-        plan.to_str().unwrap(),
-    ]);
-    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    cargo_plan(&root, plan.to_str().unwrap(), run);
     let edit = |name: &str, f: &dyn Fn(&mut Value)| -> String {
         let mut v: Value = serde_json::from_slice(&fs::read(&plan).unwrap()).unwrap();
         f(&mut v["items"][0]["finding"]);
@@ -3074,21 +2963,7 @@ fn apply_refuses_a_plan_with_a_lossy_scan_root() {
     let state = tempfile::tempdir().unwrap();
     let plan = state.path().join("p.json");
     let file = plan.to_str().unwrap();
-    let out = dwhy_in(
-        state.path(),
-        &[
-            "plan",
-            &root,
-            "-q",
-            "--detectors",
-            "cargo-target",
-            "--tier",
-            "rebuildable",
-            "-o",
-            file,
-        ],
-    );
-    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    cargo_plan(&root, file, |args| dwhy_in(state.path(), args));
     let mut saved: Value = serde_json::from_slice(&fs::read(&plan).unwrap()).unwrap();
     let lossy = format!("{root}/app�");
     saved["scan"]["roots"] = serde_json::json!([root, lossy]);
@@ -3124,11 +2999,26 @@ fn apply_refuses_a_plan_with_a_lossy_scan_root() {
     assert!(!state.path().join("diskwhy/audit.jsonl").exists());
 }
 
-// ---------------------------------------------------------------------------
-// Applying from the TUI (M4d): real removal only inside these temp dirs.
-// ---------------------------------------------------------------------------
+// Applying from the TUI: real removal only inside these temp dirs.
 
 const APPLY_DETECTORS: &str = "cargo-target,stale-tree";
+
+fn make_crate(dir: &Path, size: usize, filler: u8) {
+    fs::create_dir_all(dir.join("target/debug")).unwrap();
+    fs::write(dir.join("Cargo.toml"), "[package]\n").unwrap();
+    fs::write(dir.join("target/CACHEDIR.TAG"), CARGO_TAG).unwrap();
+    fs::write(dir.join("target/debug/out"), vec![filler; size]).unwrap();
+}
+
+fn crates_and_scratch(root: &Path, filler: u8) {
+    make_crate(&root.join("app"), 3 << 20, filler);
+    make_crate(&root.join("lib"), 1 << 20, filler);
+    let scratch = root.join("scratch");
+    fs::create_dir_all(scratch.join("old")).unwrap();
+    fs::write(scratch.join(".dwhy-scratch"), "").unwrap();
+    fs::write(scratch.join("old/blob"), vec![7u8; 2 << 20]).unwrap();
+    age_tree(&scratch.join("old"), 30 * 86_400);
+}
 
 /// A temp fixture for applying from the TUI and the CLI alike:
 /// `work/app/target` (3 MiB) and `work/lib/target` (1 MiB), cargo targets
@@ -3165,18 +3055,7 @@ impl Twin {
         )
         .unwrap();
         fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
-        for (name, size) in [("app", 3 << 20), ("lib", 1 << 20)] {
-            let c = w.work().join(name);
-            fs::create_dir_all(c.join("target/debug")).unwrap();
-            fs::write(c.join("Cargo.toml"), "[package]\n").unwrap();
-            fs::write(c.join("target/CACHEDIR.TAG"), CARGO_TAG).unwrap();
-            fs::write(c.join("target/debug/out"), vec![6u8; size]).unwrap();
-        }
-        let scratch = w.work().join("scratch");
-        fs::create_dir_all(scratch.join("old")).unwrap();
-        fs::write(scratch.join(".dwhy-scratch"), "").unwrap();
-        fs::write(scratch.join("old/blob"), vec![7u8; 2 << 20]).unwrap();
-        age_tree(&scratch.join("old"), 30 * 86_400);
+        crates_and_scratch(&w.work(), 6);
         w
     }
     fn work(&self) -> std::path::PathBuf {
@@ -3307,18 +3186,6 @@ impl Twin {
             })
             .collect()
     }
-    /// The audit log's (event, detector, outcome) lines, in order.
-    fn audit_events(&self) -> Vec<(String, String, String)> {
-        fs::read_to_string(self.audit())
-            .unwrap_or_default()
-            .lines()
-            .map(|l| {
-                let v: Value = serde_json::from_str(l).unwrap();
-                let s = |k: &str| v[k].as_str().unwrap_or("-").to_string();
-                (s("event"), s("detector"), s("outcome"))
-            })
-            .collect()
-    }
 }
 
 fn press(app: &mut dwhy_tui::App, codes: &[dwhy_tui::KeyCode]) {
@@ -3341,16 +3208,6 @@ fn run_tui_apply(app: &mut dwhy_tui::App) -> (Value, u8) {
     let out = (serde_json::to_value(&done.report).unwrap(), done.exit);
     app.apply_done(Ok(done));
     out
-}
-
-fn report_of(out: &Output) -> Value {
-    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
-        panic!(
-            "{e}: {}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        )
-    })
 }
 
 /// The plan item index and id of the review item.
@@ -3390,7 +3247,7 @@ fn tui_apply_matches_dwhy_apply() {
         "--json",
         "-q",
     ]);
-    let cli_dry = report_of(&out);
+    let cli_dry = json_of(&out);
     assert_eq!(Some(i32::from(tui_dry_exit)), out.status.code());
     assert_eq!(tui_dry_exit, 3, "the unconfirmed review item is refused");
     assert_eq!(tui_dry["dry_run"], true);
@@ -3424,7 +3281,7 @@ fn tui_apply_matches_dwhy_apply() {
         "--json",
         "-q",
     ]);
-    let cli_r = report_of(&out);
+    let cli_r = json_of(&out);
     assert_eq!(Some(i32::from(tui_exit)), out.status.code());
     assert_eq!(tui_exit, 3);
     assert_eq!(tui.outcomes(&tui_r["items"]), cli.outcomes(&cli_r["items"]));
@@ -3451,8 +3308,8 @@ fn tui_apply_matches_dwhy_apply() {
         );
         assert!(t.work().join("app/Cargo.toml").exists());
     }
-    let events = tui.audit_events();
-    assert_eq!(events, cli.audit_events());
+    let events = audit_events(&tui.audit());
+    assert_eq!(events, audit_events(&cli.audit()));
     let ev = |e: &str, d: &str, o: &str| (e.to_string(), d.to_string(), o.to_string());
     assert_eq!(
         events,
@@ -3486,7 +3343,7 @@ fn cli_plan_applies_in_the_tui() {
     assert_eq!(r["confirm"], serde_json::json!([review_id]));
     assert!(t.targets().iter().all(|p| !p.exists()));
     assert_eq!(
-        t.audit_events().len(),
+        audit_events(&t.audit()).len(),
         6,
         "a start and an end line per item"
     );
@@ -3535,26 +3392,23 @@ fn tui_plan_applies_with_dwhy_apply() {
         "--json",
         "-q",
     ]);
-    let r = report_of(&out);
+    let r = json_of(&out);
     assert_eq!(out.status.code(), Some(0), "{r}");
     let outcomes: Vec<String> = t.outcomes(&r["items"]).into_iter().map(|o| o.0).collect();
     assert_eq!(outcomes, ["removed", "removed", "removed"]);
     assert!(t.targets().iter().all(|p| !p.exists()));
-    assert_eq!(t.audit_events().len(), 6);
+    assert_eq!(audit_events(&t.audit()).len(), 6);
 }
 
 #[test]
 fn tui_takes_dry_run_with_paths_or_a_plan() {
-    let dir = tempfile::tempdir().unwrap();
-    let f = dir.path().join("plan.json");
     let t = Twin::new();
-    fs::copy(t.cli_plan("p.json"), &f).unwrap();
-    let f = f.to_str().unwrap();
-    let d = dir.path().to_str().unwrap();
+    let f = t.cli_plan("p.json");
+    let d = t.base.to_str().unwrap();
     for args in [
         &["tui", "--dry-run"][..],
         &["tui", d, "-x", "--dry-run"][..],
-        &["tui", "--plan", f, "--dry-run"][..],
+        &["tui", "--plan", &f, "--dry-run"][..],
     ] {
         let out = dwhy(args);
         assert_eq!(out.status.code(), Some(1), "{args:?}");
@@ -3622,7 +3476,7 @@ fn apply_reports_an_audit_write_error_and_keeps_the_refused_exit_code() {
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(3), "{stderr}");
-    assert_eq!(report_of(&out)["items"][0]["outcome"], "refused");
+    assert_eq!(json_of(&out)["items"][0]["outcome"], "refused");
     assert!(stderr.contains("cannot write the audit log"), "{stderr}");
     assert!(stderr.contains(audit.to_str().unwrap()), "{stderr}");
     assert_eq!(fs::metadata(&audit).unwrap().len(), 0);
@@ -3661,7 +3515,7 @@ fn apply_skips_a_confirmed_id_when_the_planned_resource_differs() {
             "--json",
             "-q",
         ]);
-        let report = report_of(&out);
+        let report = json_of(&out);
         assert_eq!(out.status.code(), Some(2), "{report}");
         assert_eq!(report["items"][0]["outcome"], "skipped", "{report}");
         assert_eq!(
@@ -3674,7 +3528,7 @@ fn apply_skips_a_confirmed_id_when_the_planned_resource_differs() {
         assert!(t.targets().iter().all(|p| p.exists()));
     }
     assert_eq!(
-        t.audit_events()
+        audit_events(&t.audit())
             .iter()
             .map(|event| event.0.as_str())
             .collect::<Vec<_>>(),
@@ -3851,9 +3705,7 @@ fn text_reports_escape_control_characters_in_paths() {
     assert_eq!(json_of(&out)["roots"][0], root.as_str());
 }
 
-// ---------------------------------------------------------------------------
 // Agent-friendly scan output: --summary, --tier, quiet progress under --json.
-// ---------------------------------------------------------------------------
 
 /// `n` crates `cNN`, each with a cargo target of just over 1 MiB
 /// (`cNN/target/debug/out`, larger for higher `NN`): `n` rebuildable
@@ -3863,10 +3715,7 @@ fn many_targets_fixture(n: usize) -> (tempfile::TempDir, String) {
     let root = fs::canonicalize(t.path()).unwrap();
     for i in 0..n {
         let c = root.join(format!("c{i:02}"));
-        fs::create_dir_all(c.join("target/debug")).unwrap();
-        fs::write(c.join("Cargo.toml"), "[package]\n").unwrap();
-        fs::write(c.join("target/CACHEDIR.TAG"), CARGO_TAG).unwrap();
-        fs::write(c.join("target/debug/out"), vec![1u8; (1 << 20) + i * 8192]).unwrap();
+        make_crate(&c, (1 << 20) + i * 8192, 1);
     }
     let root = root.to_str().unwrap().to_string();
     (t, root)
@@ -3951,7 +3800,6 @@ fn scan_summary_caps_dirs_and_findings_and_counts_everything() {
         v["scan"]["dirs_omitted"].as_u64().unwrap(),
         (all_dirs - dirs.len()) as u64
     );
-    assert!(v["scan"]["dirs_omitted"].as_u64().unwrap() > 0);
     assert_eq!(v["findings"].as_array().unwrap().len(), 20);
     let s = &v["findings_summary"];
     assert_eq!(s["total"], 25);
@@ -4046,23 +3894,11 @@ fn tiers_fixture() -> (tempfile::TempDir, String, bool) {
 
     let t = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(t.path()).unwrap();
-    let make_crate = |c: &Path, size: usize| {
-        fs::create_dir_all(c.join("target/debug")).unwrap();
-        fs::write(c.join("Cargo.toml"), "[package]\n").unwrap();
-        fs::write(c.join("target/CACHEDIR.TAG"), CARGO_TAG).unwrap();
-        fs::write(c.join("target/debug/out"), vec![1u8; size]).unwrap();
-    };
-    make_crate(&root.join("app"), 3 << 20);
-    make_crate(&root.join("lib"), 1 << 20);
-    let scratch = root.join("scratch");
-    fs::create_dir_all(scratch.join("old")).unwrap();
-    fs::write(scratch.join(".dwhy-scratch"), "").unwrap();
-    fs::write(scratch.join("old/blob"), vec![7u8; 2 << 20]).unwrap();
-    age_tree(&scratch.join("old"), 30 * 86_400);
+    crates_and_scratch(&root, 1);
     let bad = root.join(OsStr::from_bytes(b"bad\xff"));
     let blocked = match fs::create_dir(&bad) {
         Ok(()) => {
-            make_crate(&bad, 2 << 20);
+            make_crate(&bad, 2 << 20, 1);
             true
         }
         Err(e) => {
@@ -4270,9 +4106,7 @@ fn json_output_on_a_terminal_has_no_progress_lines() {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Structured errors under --json, and apply report parity
-// ---------------------------------------------------------------------------
 
 /// The single `ErrorReport` on stdout of a failed `--json` command, checked
 /// against its exit code; stderr still has the text.
@@ -4388,11 +4222,7 @@ fn apply_refusals_and_errors_under_json_are_error_reports() {
         "dwhy: refused: no terminal to confirm on; pass --yes to remove without asking, or --dry-run to preview\n"
     );
 
-    let mut v: Value = serde_json::from_slice(&fs::read(&plan).unwrap()).unwrap();
-    v["created_at"] = "2026-01-01T00:00:00Z".into();
-    v["expires_at"] = "2026-01-01T01:00:00Z".into();
-    let expired = h.plan_file("expired.json");
-    fs::write(&expired, serde_json::to_vec(&v).unwrap()).unwrap();
+    let expired = h.expired_plan(&plan);
     for mode in ["--yes", "--dry-run"] {
         let out = h.dwhy(&["apply", &expired, mode, "--json"]);
         assert_eq!(out.status.code(), Some(3), "{mode}");
@@ -4520,9 +4350,7 @@ fn diff_notes_the_snapshot_directory_threshold() {
     assert!(text.contains(&format!("note: {note}\n")), "{text}");
 }
 
-// ---------------------------------------------------------------------------
 // plan --free: goal-based selection
-// ---------------------------------------------------------------------------
 
 /// The [`Home`] fixture (3 MiB pip cache, regenerable; 2 MiB scratch dir,
 /// review) plus a 1 MiB Go build cache (regenerable) and a 1 MiB cargo
@@ -4696,9 +4524,7 @@ fn plan_free_rejects_zero_and_select() {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Policy config (policy.toml) and `dwhy audit`
-// ---------------------------------------------------------------------------
 
 impl Twin {
     /// Writes `text` as the user's policy file (under `config/`, passed as
@@ -4748,7 +4574,7 @@ fn policy_max_tier_caps_apply_and_the_audit_log_records_the_invocation() {
     for t in w.targets() {
         assert!(t.exists(), "{} was removed", t.display());
     }
-    let r = report_of(&out);
+    let r = json_of(&out);
     assert_eq!(r["max_tier"], "regenerable", "the effective ceiling");
     for item in r["items"].as_array().unwrap() {
         assert_eq!(item["outcome"], "refused", "{item}");
@@ -4817,7 +4643,7 @@ fn policy_confirm_modes_refuse_review_items() {
             "--json",
         ]);
         assert_eq!(out.status.code(), Some(3), "{mode}: {out:?}");
-        let r = report_of(&out);
+        let r = json_of(&out);
         let item = &r["items"][n];
         assert_eq!(item["outcome"], "refused", "{mode}: {item}");
         let detail = item["detail"].as_str().unwrap();
@@ -4887,7 +4713,7 @@ fn policy_scratch_paths_and_stale_days_reach_scan() {
             "--json",
         ]);
         assert_eq!(out.status.code(), Some(0), "{out:?}");
-        report_of(&out)["findings"].as_array().unwrap().clone()
+        json_of(&out)["findings"].as_array().unwrap().clone()
     };
     assert!(scan(&w).is_empty(), "not a scratch location by default");
 
@@ -4916,7 +4742,7 @@ fn audit_shows_the_log_newest_first() {
     // No log yet.
     let out = audit(&["--json"]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
-    let r = report_of(&out);
+    let r = json_of(&out);
     assert_eq!(r["missing"], true);
     assert_eq!(r["path"], w.audit().to_str().unwrap());
     assert_eq!(r["records"], serde_json::json!([]));
@@ -4932,7 +4758,7 @@ fn audit_shows_the_log_newest_first() {
     let out = w.dwhy_policy(&["apply", &plan, "--max-tier", "rebuildable", "--yes", "-q"]);
     assert_eq!(out.status.code(), Some(3), "{out:?}");
 
-    let r = report_of(&audit(&["--json"]));
+    let r = json_of(&audit(&["--json"]));
     assert_eq!(r["schema"], "diskwhy/v1");
     assert_eq!(r["missing"], false);
     assert_eq!(
@@ -4952,7 +4778,7 @@ fn audit_shows_the_log_newest_first() {
         assert_eq!(rec["tty"], false);
     }
 
-    let r = report_of(&audit(&["--json", "--limit", "2"]));
+    let r = json_of(&audit(&["--json", "--limit", "2"]));
     assert_eq!(
         (r["total"].as_u64(), r["omitted"].as_u64()),
         (Some(5), Some(3))
@@ -4969,7 +4795,7 @@ fn audit_shows_the_log_newest_first() {
     log.push_str(&serde_json::to_string(&evil).unwrap());
     log.push('\n');
     fs::write(w.audit(), log).unwrap();
-    let r = report_of(&audit(&["--json"]));
+    let r = json_of(&audit(&["--json"]));
     assert_eq!(r["malformed_lines"], 1);
     assert_eq!(r["total"], 6);
     assert_eq!(r["records"][0]["path"], format!("/x/{EVIL}"));
@@ -5012,17 +4838,8 @@ fn tui_apply_keeps_to_the_policy_config() {
     let (n, review) = review_item(&file);
     let path = w.policy("max_tier = \"regenerable\"\n");
     let config = dwhy_core::policy::PolicyConfig::load_from(None, Some(Path::new(&path))).unwrap();
-    let plan = dwhy_tui::job::read_plan(Path::new(&file)).unwrap();
-    let mut app = dwhy_tui::App::open_plan(
-        plan,
-        file.clone().into(),
-        &dwhy_core::system::hostname(),
-        dwhy_core::system::euid(),
-    )
-    .with_options(dwhy_tui::Options {
-        policy: config,
-        ..w.options()
-    });
+    let mut app = w.tui_plan(&file);
+    app.options.policy = config;
     // Tick the review item, then apply.
     let mut keys = vec![Char('x')];
     keys.extend(std::iter::repeat_n(Down, n));

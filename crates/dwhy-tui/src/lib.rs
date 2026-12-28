@@ -5,12 +5,10 @@
 //! The UI is a state machine ([`app::App`]) fed key events and scan messages; [`ui::draw`]
 //! renders it, so tests use ratatui's `TestBackend` and no terminal.
 //!
-//! M4a: the tree browser. M4b: the findings list and detail view. M4c:
-//! marking findings, the plan preview (built with core `plan::build` on a
-//! worker thread) and plan files: `w` writes one,
-//! [`run_plan`] opens one. M4d runs apply on a worker thread through
-//! [`job::ApplyJob`]. See “TUI details” in `docs/DESIGN.md` for the confirmation
-//! and results screens, dry runs and quitting during apply.
+//! Workers build the plan preview with `plan::build` and run apply through
+//! [`job::ApplyJob`]. Use `w` to write a plan and [`run_plan`] to open one.
+//! See “TUI details” in `docs/DESIGN.md` for confirmation, results, dry runs
+//! and quitting during apply.
 
 pub mod app;
 pub mod job;
@@ -698,6 +696,30 @@ mod tests {
         }
     }
 
+    fn press_then_quit(
+        term: &mut Terminal<TestBackend>,
+        app: &mut App,
+        code: KeyCode,
+        workers: &mut Workers,
+    ) {
+        let (_tx, rx) = mpsc::channel();
+        let mut keys = [
+            Event::Key(KeyEvent::new(code, KeyModifiers::NONE)),
+            key('q'),
+        ]
+        .into_iter();
+        run_loop(
+            term,
+            app,
+            &rx,
+            &Termination::default(),
+            |_| Ok(true),
+            || Ok(keys.next().unwrap()),
+            workers,
+        )
+        .unwrap();
+    }
+
     #[test]
     fn apply_progress_keys_do_not_act_on_unseen_results() {
         let fixture = Crates::new();
@@ -726,22 +748,7 @@ mod tests {
                 }),
                 ..Workers::default()
             };
-            let (_tx, rx) = mpsc::channel();
-            let mut keys = [
-                Event::Key(KeyEvent::new(code, KeyModifiers::NONE)),
-                key('q'),
-            ]
-            .into_iter();
-            run_loop(
-                &mut term,
-                &mut app,
-                &rx,
-                &Termination::default(),
-                |_| Ok(true),
-                || Ok(keys.next().unwrap()),
-                &mut workers,
-            )
-            .unwrap();
+            press_then_quit(&mut term, &mut app, code, &mut workers);
             assert!(workers.apply.is_none());
             assert!(app.take_scan().is_none());
             let screen = term.backend().to_string();
@@ -807,22 +814,7 @@ mod tests {
                 "Building the plan"
             };
             assert!(progress.contains(waiting), "{progress}");
-            let (_tx, rx) = mpsc::channel();
-            let mut keys = [
-                Event::Key(KeyEvent::new(code, KeyModifiers::NONE)),
-                key('q'),
-            ]
-            .into_iter();
-            run_loop(
-                &mut term,
-                &mut app,
-                &rx,
-                &Termination::default(),
-                |_| Ok(true),
-                || Ok(keys.next().unwrap()),
-                &mut workers,
-            )
-            .unwrap();
+            press_then_quit(&mut term, &mut app, code, &mut workers);
             assert!(app.take_request().is_none());
             let b = app.browser().unwrap();
             if code == KeyCode::Char('w') {
@@ -880,8 +872,7 @@ mod tests {
 
     /// `q` while an item is being removed: that item finishes, the other
     /// does not run (it is audited as skipped), and the TUI says it is
-    /// stopping. The command's output is captured by core: it is not on
-    /// the screen (see the next test for stdout and stderr).
+    /// stopping. `apply_command_output_never_reaches_the_terminal` runs this test by name.
     #[test]
     fn quitting_mid_apply_finishes_the_item_and_runs_no_more() {
         let c = Crates::new();
@@ -1065,9 +1056,8 @@ mod tests {
         }
     }
 
-    /// The previous test, run in a child process with its output captured:
-    /// the fake cargo's stdout and stderr never reach the process's own
-    /// stdout or stderr, the terminal the TUI owns.
+    /// Run `quitting_mid_apply_finishes_the_item_and_runs_no_more` as a child
+    /// to check that fake cargo's stdout and stderr never reach the terminal.
     #[test]
     fn apply_command_output_never_reaches_the_terminal() {
         let out = std::process::Command::new(std::env::current_exe().unwrap())

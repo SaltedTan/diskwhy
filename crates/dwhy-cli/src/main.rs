@@ -16,11 +16,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
-use dwhy_core::apply::{self, Audit, Check, Policy};
+use dwhy_core::apply::{self, Audit, Policy};
 use dwhy_core::detect;
 use dwhy_core::mounts::MountTable;
 use dwhy_core::plan::{self, Selection};
-use dwhy_core::policy::PolicyConfig;
 use dwhy_core::report::{
     DEFAULT_SUMMARY_DEPTH, DEFAULT_SUMMARY_DIRS, DEFAULT_SUMMARY_FINDINGS, ErrorKind, ErrorReport,
     SummaryLimits, Tier,
@@ -193,7 +192,7 @@ impl From<ScanTierArg> for Tier {
     }
 }
 
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Default)]
 struct TuiArgs {
     /// Directories to scan (default: the current directory).
     paths: Vec<PathBuf>,
@@ -415,35 +414,18 @@ fn main() -> ExitCode {
             return ExitCode::from(code);
         }
     };
-    let json = match &cli.command {
-        Some(Command::Scan(a)) => a.json,
-        Some(Command::Plan(a)) => a.json,
-        Some(Command::Apply(a)) => a.json,
-        Some(Command::Diff(a)) => a.json,
-        Some(Command::Watch(a)) => a.json,
-        Some(Command::Explain(a)) => a.json,
-        Some(Command::Doctor { json }) => *json,
-        Some(Command::Audit(a)) => a.json,
-        Some(Command::Tui(_) | Command::Guide) | None => false,
-    };
-    let res = match cli.command {
-        Some(Command::Scan(args)) => run_scan(args),
-        Some(Command::Plan(args)) => run_plan(args),
-        Some(Command::Apply(args)) => run_apply(args),
-        Some(Command::Diff(args)) => run_diff(args),
-        Some(Command::Watch(args)) => run_watch(args),
-        Some(Command::Explain(args)) => run_explain(args),
-        Some(Command::Doctor { json }) => run_doctor(json),
-        Some(Command::Audit(args)) => run_audit(args),
-        Some(Command::Guide) => guide::run(),
-        Some(Command::Tui(args)) => run_tui(args),
-        None => run_tui(TuiArgs {
-            paths: Vec::new(),
-            one_file_system: false,
-            cross_filesystems: false,
-            plan: None,
-            dry_run: false,
-        }),
+    let (json, res) = match cli.command {
+        Some(Command::Scan(args)) => (args.json, run_scan(args)),
+        Some(Command::Plan(args)) => (args.json, run_plan(args)),
+        Some(Command::Apply(args)) => (args.json, run_apply(args)),
+        Some(Command::Diff(args)) => (args.json, run_diff(args)),
+        Some(Command::Watch(args)) => (args.json, run_watch(args)),
+        Some(Command::Explain(args)) => (args.json, run_explain(args)),
+        Some(Command::Audit(args)) => (args.json, run_audit(args)),
+        Some(Command::Doctor { json }) => (json, run_doctor(json)),
+        Some(Command::Guide) => (false, guide::run()),
+        Some(Command::Tui(args)) => (false, run_tui(args)),
+        None => (false, run_tui(TuiArgs::default())),
     };
     match res {
         Ok(code) => ExitCode::from(code),
@@ -558,15 +540,8 @@ fn usage_message(rendered: &str) -> (String, Option<String>) {
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-/// The policy config (`/etc/diskwhy/policy.toml`, then the user's). A file
-/// that exists but is unreadable or invalid is an error: commands fail
-/// closed rather than run without a limit someone set.
-fn policy_config() -> Result<PolicyConfig> {
-    Ok(PolicyConfig::load()?)
-}
-
 fn run_tui(args: TuiArgs) -> Result<u8> {
-    let policy = policy_config()?;
+    let policy = ops::policy_config()?;
     let opts = dwhy_tui::Options {
         paths: args.paths,
         cross_filesystems: args.cross_filesystems,
@@ -583,17 +558,6 @@ fn run_tui(args: TuiArgs) -> Result<u8> {
         Some(file) => dwhy_tui::run_plan(file, opts),
         None => dwhy_tui::run(opts),
     }
-    .map_err(|e| {
-        let mut message = String::new();
-        for c in e.to_string().chars() {
-            if c.is_control() {
-                message.extend(c.escape_default());
-            } else {
-                message.push(c);
-            }
-        }
-        message.into()
-    })
 }
 
 /// How the CLI walks and reports progress: progress and status lines on a
@@ -601,6 +565,15 @@ fn run_tui(args: TuiArgs) -> Result<u8> {
 struct Term {
     threads: usize,
     quiet: bool,
+}
+
+impl Term {
+    fn new(threads: usize, quiet: bool, json: bool) -> Self {
+        Self {
+            threads,
+            quiet: silent_progress(quiet, json),
+        }
+    }
 }
 
 impl ops::Frontend for Term {
@@ -611,14 +584,34 @@ impl ops::Frontend for Term {
         min_dir_bytes: u64,
         mounts: &MountTable,
     ) -> std::result::Result<scan::ScanResult, scan::ScanError> {
-        measure(
-            paths,
-            one_filesystem,
-            min_dir_bytes,
-            self.threads,
-            self.quiet,
-            mounts,
-        )
+        let roots = ops::prepare(paths, one_filesystem, &|msg| self.warn(msg))?;
+        let opts = ops::scan_options(one_filesystem, min_dir_bytes, self.threads);
+        let progress = Arc::new(Progress::default());
+        let done = Arc::new(AtomicBool::new(false));
+        let ticker = (!self.quiet && std::io::stderr().is_terminal()).then(|| {
+            let (progress, done) = (progress.clone(), done.clone());
+            std::thread::spawn(move || {
+                let mut err = std::io::stderr();
+                while !done.load(Ordering::Relaxed) {
+                    let _ = write!(
+                        err,
+                        "\r\x1b[2Kscanning… {} entries, {}",
+                        units::thousands(progress.entries.load(Ordering::Relaxed)),
+                        units::human(progress.allocated.load(Ordering::Relaxed))
+                    );
+                    let _ = err.flush();
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                let _ = write!(err, "\r\x1b[2K");
+                let _ = err.flush();
+            })
+        });
+        let result = scan::scan(&roots, &opts, mounts, &progress);
+        done.store(true, Ordering::Relaxed);
+        if let Some(t) = ticker {
+            let _ = t.join();
+        }
+        result
     }
 
     fn status(&self, msg: Option<&str>) {
@@ -654,10 +647,7 @@ fn run_scan(args: ScanArgs) -> Result<u8> {
         }),
         snapshot: args.snapshot,
     };
-    let term = Term {
-        threads: args.threads,
-        quiet: silent_progress(args.quiet, args.json),
-    };
+    let term = Term::new(args.threads, args.quiet, args.json);
     let ops::ScanOutcome {
         report,
         snapshot_error,
@@ -696,10 +686,7 @@ fn run_diff(args: DiffArgs) -> Result<u8> {
         detectors: args.detectors.clone(),
         snapshot: args.snapshot,
     };
-    let term = Term {
-        threads: args.threads,
-        quiet: silent_progress(args.quiet, args.json),
-    };
+    let term = Term::new(args.threads, args.quiet, args.json);
     let ops::DiffOutcome {
         report: d,
         snapshot_error,
@@ -727,10 +714,7 @@ fn run_watch(args: WatchArgs) -> Result<u8> {
         cross_filesystems: args.cross_filesystems,
         no_docker: args.no_docker,
     };
-    let term = Term {
-        threads: args.threads,
-        quiet: silent_progress(args.quiet, args.json),
-    };
+    let term = Term::new(args.threads, args.quiet, args.json);
     let r = ops::watch(&req, &term)?;
     if args.json {
         print_json(&r)?;
@@ -742,10 +726,7 @@ fn run_watch(args: WatchArgs) -> Result<u8> {
 
 fn run_explain(args: ExplainArgs) -> Result<u8> {
     let query = args.target.to_str().ok_or(ops::EXPLAIN_UTF8_PATH)?;
-    let term = Term {
-        threads: args.threads,
-        quiet: silent_progress(args.quiet, args.json),
-    };
+    let term = Term::new(args.threads, args.quiet, args.json);
     let report = ops::explain(query, args.detectors.as_deref(), &term)?;
     if args.json {
         print_json(&report)?;
@@ -774,10 +755,7 @@ fn run_plan(args: PlanArgs) -> Result<u8> {
             free: args.free,
         },
     };
-    let term = Term {
-        threads: args.threads,
-        quiet: silent_progress(args.quiet, args.json),
-    };
+    let term = Term::new(args.threads, args.quiet, args.json);
     let ops::PlanOutcome {
         plan,
         above_ceiling: above,
@@ -817,7 +795,7 @@ fn run_apply(args: ApplyArgs) -> Result<u8> {
     if let Some(names) = &plan.scan.detectors {
         detect::validate_selection(names)?;
     }
-    let config = policy_config()?;
+    let config = ops::policy_config()?;
     if let Some(bad) = args
         .confirm
         .iter()
@@ -860,29 +838,30 @@ fn run_apply(args: ApplyArgs) -> Result<u8> {
             true,
         ));
     }
-    let term = Term {
-        threads: args.threads,
-        quiet: silent_progress(args.quiet, args.json),
-    };
+    let term = Term::new(args.threads, args.quiet, args.json);
     let mut checks = ops::survey(&plan, &policy, &config, &term)?;
-    let ready: Vec<&Check> = checks.iter().filter(|c| c.ready()).collect();
-    // Counts a root mounted below another root on its own, as `plan.bytes` does.
-    let would_free = apply::total_bytes_for_checks(ready.iter().copied());
     if args.dry_run {
         let r = apply::report(&plan, &checks, &policy, true, &env);
-        print_apply(&r, args.json, None, Some(would_free))?;
+        print_apply(&r, args.json, None)?;
         return Ok(apply::exit_code(&r));
     }
-    if ask && !ready.is_empty() {
+    let ready = if ask {
+        checks.iter().filter(|c| c.ready()).count()
+    } else {
+        0
+    };
+    if ready > 0 {
         let preview = apply::report(&plan, &checks, &policy, true, &env);
         let mut err = std::io::stderr().lock();
-        human::render_apply(&mut err, &preview, None, true, Some(would_free))?;
-        let bytes = would_free;
+        human::render_apply(&mut err, &preview, None, true)?;
+        let bytes = preview
+            .would_free
+            .expect("a dry run reports its byte estimate");
         write!(
             err,
             "remove {} item{} ({})? [y/N] ",
-            ready.len(),
-            if ready.len() == 1 { "" } else { "s" },
+            ready,
+            if ready == 1 { "" } else { "s" },
             units::human(bytes)
         )?;
         err.flush()?;
@@ -912,12 +891,11 @@ fn run_apply(args: ApplyArgs) -> Result<u8> {
     }
     let mut audit = Audit::open_placed(Audit::default_path().as_deref())?;
     let mounts = MountTable::read().map_err(|e| format!("cannot read the mount table: {e}"))?;
-    let quiet = silent_progress(args.quiet, args.json);
     let mut status: Option<StatusLine> = None;
     let audit_errors = apply::execute(&plan, &mut checks, &mut audit, &mounts, &env, &mut |item| {
         drop(status.take());
         status = status_line(
-            quiet,
+            term.quiet,
             &format!(
                 "removing {}…",
                 dwhy_core::detect::escape_controls(&item.path)
@@ -930,7 +908,7 @@ fn run_apply(args: ApplyArgs) -> Result<u8> {
     }
     let mut r = apply::report(&plan, &checks, &policy, false, &env);
     r.audit_log = Some(audit.path().to_string_lossy().into_owned());
-    print_apply(&r, args.json, Some(audit.path()), None)?;
+    print_apply(&r, args.json, Some(audit.path()))?;
     Ok(apply::exit_code(&r))
 }
 
@@ -938,12 +916,11 @@ fn print_apply(
     r: &dwhy_core::report::ApplyReport,
     json: bool,
     audit: Option<&std::path::Path>,
-    would_free: Option<u64>,
 ) -> Result<()> {
     if json {
         print_json(r)?;
     } else {
-        human::render_apply(&mut std::io::stdout().lock(), r, audit, false, would_free)?;
+        human::render_apply(&mut std::io::stdout().lock(), r, audit, false)?;
     }
     Ok(())
 }
@@ -972,48 +949,6 @@ impl Drop for StatusLine {
         let _ = write!(err, "\r\x1b[2K");
         let _ = err.flush();
     }
-}
-
-/// Walks `paths` (default: the current directory, see [`ops::prepare`]) with
-/// a progress line on a terminal stderr unless `quiet`.
-fn measure(
-    paths: &[PathBuf],
-    one_fs: bool,
-    min_dir_bytes: u64,
-    threads: usize,
-    quiet: bool,
-    mounts: &MountTable,
-) -> std::result::Result<scan::ScanResult, scan::ScanError> {
-    let roots = ops::prepare(paths, one_fs, &|msg| {
-        ops::Frontend::warn(&Term { threads, quiet }, msg)
-    })?;
-    let opts = ops::scan_options(one_fs, min_dir_bytes, threads);
-    let progress = Arc::new(Progress::default());
-    let done = Arc::new(AtomicBool::new(false));
-    let ticker = (!quiet && std::io::stderr().is_terminal()).then(|| {
-        let (progress, done) = (progress.clone(), done.clone());
-        std::thread::spawn(move || {
-            let mut err = std::io::stderr();
-            while !done.load(Ordering::Relaxed) {
-                let _ = write!(
-                    err,
-                    "\r\x1b[2Kscanning… {} entries, {}",
-                    units::thousands(progress.entries.load(Ordering::Relaxed)),
-                    units::human(progress.allocated.load(Ordering::Relaxed))
-                );
-                let _ = err.flush();
-                std::thread::sleep(Duration::from_millis(200));
-            }
-            let _ = write!(err, "\r\x1b[2K");
-            let _ = err.flush();
-        })
-    });
-    let result = scan::scan(&roots, &opts, mounts, &progress);
-    done.store(true, Ordering::Relaxed);
-    if let Some(t) = ticker {
-        let _ = t.join();
-    }
-    result
 }
 
 fn run_audit(args: AuditArgs) -> Result<u8> {

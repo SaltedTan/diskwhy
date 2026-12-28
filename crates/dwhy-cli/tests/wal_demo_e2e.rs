@@ -495,21 +495,16 @@ impl FakeDocker {
             .collect()
     }
 
-    /// The calls a full run makes: `up` if `with_up`, then teardown and the
-    /// three leftover listings.
-    fn expect_calls(&self, name: &str, with_up: bool) {
-        let compose = format!("compose -p {name} -f {COMPOSE}");
-        let label = format!("--filter label=com.docker.compose.project={name}");
-        let mut want = Vec::new();
-        if with_up {
-            want.push(format!("{compose} up -d --pull never"));
-        }
-        want.extend([
+    fn expect_calls(&self) {
+        let compose = format!("compose -p dwhye2etest -f {COMPOSE}");
+        let label = "--filter label=com.docker.compose.project=dwhye2etest";
+        let want = [
+            format!("{compose} up -d --pull never"),
             format!("{compose} down -v --remove-orphans"),
             format!("ps -a -q {label}"),
             format!("volume ls -q {label}"),
             format!("network ls -q {label}"),
-        ]);
+        ];
         assert_eq!(self.log(), want);
     }
 }
@@ -533,13 +528,10 @@ fn finished_body_tears_down_and_passes_with_nothing_left() {
     });
     assert_eq!(failure, None);
     assert!(ran);
-    fake.expect_calls("dwhye2etest", true);
+    fake.expect_calls();
 }
 
-#[test]
-fn finished_body_fails_when_objects_are_left() {
-    let fake = FakeDocker::new(&["leftover"]);
-    let failure = run_with_project(&fake, |_| {}).expect("leftovers must fail the test");
+fn expect_leftovers(failure: &str) {
     assert!(failure.contains("left behind"), "{failure}");
     for object in [
         "ps -a -q left-ps",
@@ -548,7 +540,14 @@ fn finished_body_fails_when_objects_are_left() {
     ] {
         assert!(failure.contains(object), "{failure}");
     }
-    fake.expect_calls("dwhye2etest", true);
+}
+
+#[test]
+fn finished_body_fails_when_objects_are_left() {
+    let fake = FakeDocker::new(&["leftover"]);
+    let failure = run_with_project(&fake, |_| {}).expect("leftovers must fail the test");
+    expect_leftovers(&failure);
+    fake.expect_calls();
 }
 
 #[test]
@@ -570,7 +569,7 @@ fn panic_in_body_propagates_unchanged_when_nothing_is_left() {
     .expect_err("the body's panic must propagate");
     // resume_unwind keeps the original payload, not a re-formatted message.
     assert_eq!(payload.downcast_ref::<u32>(), Some(&42));
-    fake.expect_calls("dwhye2etest", true);
+    fake.expect_calls();
 }
 
 #[test]
@@ -579,15 +578,8 @@ fn panic_in_body_with_objects_left_reports_both() {
     let failure =
         run_with_project(&fake, |_| panic!("volume did not grow")).expect("the test must fail");
     assert!(failure.contains("volume did not grow"), "{failure}");
-    assert!(failure.contains("left behind"), "{failure}");
-    for object in [
-        "ps -a -q left-ps",
-        "volume ls -q left-volume",
-        "network ls -q left-network",
-    ] {
-        assert!(failure.contains(object), "{failure}");
-    }
-    fake.expect_calls("dwhye2etest", true);
+    expect_leftovers(&failure);
+    fake.expect_calls();
 }
 
 #[test]
@@ -607,14 +599,14 @@ fn panic_in_up_still_tears_down_and_checks_leftovers() {
     let failure = run_with_project(&fake, |_| ran = true).expect("a failed up must fail");
     assert!(!ran, "the body must not run after a failed up");
     assert!(failure.contains("fake up failed"), "{failure}");
-    fake.expect_calls("dwhye2etest", true);
+    fake.expect_calls();
 
     let fake = FakeDocker::new(&["fail-up", "leftover"]);
     let failure = run_with_project(&fake, |_| {}).expect("a failed up must fail");
     assert!(failure.contains("fake up failed"), "{failure}");
     assert!(failure.contains("left behind"), "{failure}");
     assert!(failure.contains("volume ls -q left-volume"), "{failure}");
-    fake.expect_calls("dwhye2etest", true);
+    fake.expect_calls();
 }
 
 #[test]

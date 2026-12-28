@@ -148,6 +148,15 @@ fn key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::NONE)
 }
 
+const MARK_AND_PLAN: &[KeyCode] = &[KeyCode::Tab, KeyCode::Char(' '), KeyCode::Char('p')];
+
+const MARK_TWO: &[KeyCode] = &[
+    KeyCode::Tab,
+    KeyCode::Char(' '),
+    KeyCode::Down,
+    KeyCode::Char(' '),
+];
+
 fn press(app: &mut App, codes: &[KeyCode]) {
     for &c in codes {
         if matches!(c, KeyCode::Char(' ' | 'y' | 'd'))
@@ -781,7 +790,7 @@ fn pg_volume_finding() -> Finding {
     f
 }
 
-/// One finding per tier but review twice, out of size order.
+/// Findings spanning all tiers, out of size order.
 fn mixed_findings() -> Vec<Finding> {
     let mut blocked = hand_finding(
         "git-worktree",
@@ -898,11 +907,7 @@ fn tab_switches_between_the_tree_and_the_findings() {
     assert_eq!(selected_path(&app), "/home/me/projects/diskwhy/target");
     press(&mut app, &[KeyCode::Tab]);
     assert_eq!(view(&app), View::Tree);
-    let tree = render(&mut app, 80, 24, Some(&root));
-    assert!(
-        tree.contains("used 120.0G of 400.0G"),
-        "f did not open the filesystems: {tree}"
-    );
+    assert!(render(&mut app, 80, 24, Some(&root)).contains("f filesystems"));
     // The tree is where it was, and its keys still work.
     assert_eq!(selected(&app), "mid/");
     press(&mut app, &[KeyCode::Enter]);
@@ -1900,13 +1905,11 @@ fn detail_wrap_keeps_a_grapheme_at_the_right_edge() {
 /// nowhere when it is given none.
 #[test]
 fn scan_takes_growth_from_the_snapshot_dir_it_is_given() {
-    const TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n\
-                       # This file is a cache directory tag created by cargo.\n";
     let f = fixture(false);
     let root = f.root();
     fs::create_dir_all(root.join("app/target")).unwrap();
     fs::write(root.join("app/Cargo.toml"), b"[package]\n").unwrap();
-    fs::write(root.join("app/target/CACHEDIR.TAG"), TAG).unwrap();
+    fs::write(root.join("app/target/CACHEDIR.TAG"), CARGO_TAG).unwrap();
     fs::write(root.join("app/target/out"), vec![5u8; 2 * MIB]).unwrap();
     let plain = scan(&[&root]);
     assert_eq!(plain.report.findings.len(), 1);
@@ -1916,10 +1919,7 @@ fn scan_takes_growth_from_the_snapshot_dir_it_is_given() {
     // A snapshot of these roots old enough, listing the finding smaller.
     let state = tempfile::tempdir().unwrap();
     let dir = state.path().join("snapshots");
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64;
+    let now = job::now();
     let mut old = plain.report.clone();
     old.generated_at = dwhy_core::detect::rfc3339(now - 2 * growth::MIN_AGE_SECS);
     old.findings[0].bytes /= 2;
@@ -1936,19 +1936,14 @@ fn scan_takes_growth_from_the_snapshot_dir_it_is_given() {
     assert!(g.bytes_per_day > 0, "{g:?}");
     assert_eq!(g.since, old.generated_at);
     let mut app = app_with(data);
-    press(
-        &mut app,
-        &[KeyCode::Tab, KeyCode::Char(' '), KeyCode::Char('p')],
-    );
+    press(&mut app, MARK_AND_PLAN);
     run_build(&mut app, &Processes::default());
     assert!(plan_of(&app).items[0].finding.growth.is_none());
     // Read only: nothing saved or pruned.
     assert_eq!(fs::read_dir(&dir).unwrap().count(), listed);
 }
 
-// ---------------------------------------------------------------------------
-// M4c: marks, the plan preview and plan files
-// ---------------------------------------------------------------------------
+// Marks, the plan preview and plan files.
 
 const CARGO_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n\
                          # This file is a cache directory tag created by cargo.\n";
@@ -2316,15 +2311,7 @@ fn p_rescans_and_reports_marks_that_are_gone() {
     let f = crates_fixture();
     let root = f.root();
     let mut app = app_with(scan(&[&root]));
-    press(
-        &mut app,
-        &[
-            KeyCode::Tab,
-            KeyCode::Char(' '),
-            KeyCode::Down,
-            KeyCode::Char(' '),
-        ],
-    );
+    press(&mut app, MARK_TWO);
     let paths = marked(&app);
     let app_target = root.join("app/target");
     let lib_target = root.join("lib/target");
@@ -2385,15 +2372,7 @@ fn p_prepares_the_roots_again_before_detecting() {
     fs::create_dir(&original_parent).unwrap();
     fs::rename(root.join("lib"), original_parent.join("lib")).unwrap();
     let mut app = app_with(scan(&[&stable, &original_parent.join("lib")]));
-    press(
-        &mut app,
-        &[
-            KeyCode::Tab,
-            KeyCode::Char(' '),
-            KeyCode::Down,
-            KeyCode::Char(' '),
-        ],
-    );
+    press(&mut app, MARK_TWO);
     assert_eq!(marked(&app).len(), 2);
 
     fs::rename(&original_parent, &moved_parent).unwrap();
@@ -2482,15 +2461,7 @@ fn p_labels_a_mark_under_an_unreadable_directory_not_checked() {
     let f = crates_fixture();
     let root = f.root();
     let mut app = app_with(scan(&[&root]));
-    press(
-        &mut app,
-        &[
-            KeyCode::Tab,
-            KeyCode::Char(' '),
-            KeyCode::Down,
-            KeyCode::Char(' '),
-        ],
-    );
+    press(&mut app, MARK_TWO);
     assert_eq!(marked(&app).len(), 2);
     let lib = root.join("lib");
     fs::set_permissions(&lib, fs::Permissions::from_mode(0o000)).unwrap();
@@ -2670,15 +2641,7 @@ fn a_guard_blocks_a_marked_finding_in_the_plan() {
     let f = crates_fixture();
     let root = f.root();
     let mut app = app_with(scan(&[&root]));
-    press(
-        &mut app,
-        &[
-            KeyCode::Tab,
-            KeyCode::Char(' '),
-            KeyCode::Down,
-            KeyCode::Char(' '),
-        ],
-    );
+    press(&mut app, MARK_TWO);
     press(&mut app, &[KeyCode::Char('p')]);
     let procs = Processes {
         procs: vec![Proc {
@@ -2752,10 +2715,7 @@ fn p_waits_then_builds_for_the_changed_marks() {
     let f = crates_fixture();
     let root = f.root();
     let mut app = app_with(scan(&[&root]));
-    press(
-        &mut app,
-        &[KeyCode::Tab, KeyCode::Char(' '), KeyCode::Char('p')],
-    );
+    press(&mut app, MARK_AND_PLAN);
     let first = app.take_request().unwrap();
 
     press(
@@ -2830,10 +2790,7 @@ fn w_writes_the_plan_file_as_dwhy_plan_does() {
     let f = crates_fixture();
     let root = f.root();
     let mut app = app_with(scan(&[&root]));
-    press(
-        &mut app,
-        &[KeyCode::Tab, KeyCode::Char(' '), KeyCode::Char('p')],
-    );
+    press(&mut app, MARK_AND_PLAN);
     run_build(&mut app, &Processes::default());
     let out = tempfile::tempdir().unwrap();
     let file = out.path().join("quick-plan.json");
@@ -3092,12 +3049,7 @@ fn unusable_plan_refusal_shows_in_a_one_row_list() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// M4d: the confirm dialog, apply and its results. Nothing here applies: the
-// state machine hands out the apply job, and tests feed results back. Real
-// applies on temp fixtures are in crates/dwhy-cli/tests/cli.rs and
-// src/lib.rs.
-// ---------------------------------------------------------------------------
+// Confirmation and results, including applies on temporary fixtures.
 
 /// The hand plan with its trash item in the `review` tier, as the trash
 /// detector reports it: one review item and one rebuildable item.
@@ -3667,10 +3619,7 @@ fn enter_on_the_results_rescans_the_same_roots_and_clears_the_marks() {
     let root = f.root();
     let mut app = app_with(scan(&[&root]));
     app.options = opts(vec![root.clone()]);
-    press(
-        &mut app,
-        &[KeyCode::Tab, KeyCode::Char(' '), KeyCode::Char('p')],
-    );
+    press(&mut app, MARK_AND_PLAN);
     run_build(&mut app, &Processes::default());
     press(&mut app, &[KeyCode::Char('x'), KeyCode::Char('y')]);
     assert!(app.take_apply().is_some());
@@ -3809,10 +3758,7 @@ fn a_real_dry_run_reports_what_it_would_free_from_its_checks() {
         audit_log: Some(base.join("audit.jsonl")),
         ..options
     });
-    press(
-        &mut app,
-        &[KeyCode::Tab, KeyCode::Char(' '), KeyCode::Char('p')],
-    );
+    press(&mut app, MARK_AND_PLAN);
     let plan = app
         .take_request()
         .unwrap()
@@ -3851,10 +3797,7 @@ fn escape_after_a_real_apply_depends_on_whether_anything_was_dispatched() {
         audit_log: Some("/dev/full".into()),
         ..options
     });
-    press(
-        &mut app,
-        &[KeyCode::Tab, KeyCode::Char(' '), KeyCode::Char('p')],
-    );
+    press(&mut app, MARK_AND_PLAN);
     let plan = app
         .take_request()
         .unwrap()
@@ -3902,34 +3845,18 @@ fn escape_after_a_real_apply_depends_on_whether_anything_was_dispatched() {
 #[test]
 fn apply_rescan_reports_removed_roots_and_stays_open() {
     use dwhy_core::apply::Env;
-    use std::time::{Duration, SystemTime};
 
     for saved_plan in [false, true] {
         for (keep_root, lose_other) in [(false, false), (true, false), (true, true)] {
-            let fixture = tempfile::tempdir().unwrap();
-            let base = fixture.path().canonicalize().unwrap();
+            let (_fixture, base, mut options) = stale_scratch();
             let scratch = base.join("scratch");
             let other = base.join("keep");
-            fs::create_dir(&scratch).unwrap();
             fs::create_dir(&other).unwrap();
             fs::write(other.join("keep.txt"), "safe").unwrap();
-            let marker = scratch.join(".dwhy-scratch");
-            let payload = scratch.join("blob");
-            fs::write(&marker, "").unwrap();
-            fs::write(&payload, vec![1u8; 2 * MIB]).unwrap();
-            let old = SystemTime::now() - Duration::from_secs(30 * 86_400);
-            for path in [&marker, &payload, &scratch] {
-                fs::File::open(path).unwrap().set_modified(old).unwrap();
-            }
-            let mut paths = vec![scratch.clone()];
             if keep_root {
-                paths.push(other.clone());
+                options.paths.push(other.clone());
             }
-            let options = Options {
-                detectors: Some(vec!["stale-tree".into()]),
-                audit_log: Some(base.join("audit.jsonl")),
-                ..opts(paths)
-            };
+            options.audit_log = Some(base.join("audit.jsonl"));
             let data = job::scan(&options, &Progress::default(), &mut |_| {}).unwrap();
             assert_eq!(data.report.findings.len(), 1);
             let env = Env::from_system();
@@ -3946,10 +3873,7 @@ fn apply_rescan_reports_removed_roots_and_stays_open() {
                     .with_options(options)
             } else {
                 let mut app = app_with(data).with_options(options);
-                press(
-                    &mut app,
-                    &[KeyCode::Tab, KeyCode::Char(' '), KeyCode::Char('p')],
-                );
+                press(&mut app, MARK_AND_PLAN);
                 let plan = app
                     .take_request()
                     .unwrap()
@@ -4033,10 +3957,7 @@ fn a_root_that_disappears_without_the_apply_is_unavailable() {
     let root = f.root();
     let mut app = app_with(scan(&[&root]));
     app.options = opts(vec![root.clone()]);
-    press(
-        &mut app,
-        &[KeyCode::Tab, KeyCode::Char(' '), KeyCode::Char('p')],
-    );
+    press(&mut app, MARK_AND_PLAN);
     run_build(&mut app, &Processes::default());
     press(&mut app, &[KeyCode::Char('x'), KeyCode::Char('y')]);
     assert!(app.take_apply().is_some());

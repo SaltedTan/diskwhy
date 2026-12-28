@@ -522,24 +522,20 @@ fn draw_confirm(
     };
     let selected = p.items.get(c.selected).map(|i| &i.finding);
     let refusal = selected.and_then(refused);
-    let status = match selected {
-        Some(f) if f.tier == Tier::Blocked => "blocked: never applied".into(),
-        Some(f) if f.action.kind == ActionKind::Advice => {
+    let status = match (selected, refusal) {
+        (Some(f), _) if f.tier == Tier::Blocked => "blocked: never applied".into(),
+        (Some(f), _) if f.action.kind == ActionKind::Advice => {
             format!("{}: advice only, nothing runs", tier_name(f.tier))
         }
-        Some(f) if refusal.is_some() => format!(
-            "{}: refused: {}",
-            tier_name(f.tier),
-            sanitize(refusal.as_deref().unwrap_or_default())
-        ),
-        Some(f) if f.tier == Tier::Review && c.confirmed.contains(&f.id) => {
+        (Some(f), Some(reason)) => format!("{}: refused: {}", tier_name(f.tier), sanitize(&reason)),
+        (Some(f), _) if f.tier == Tier::Review && c.confirmed.contains(&f.id) => {
             "review: confirmed".to_string()
         }
-        Some(f) if f.tier == Tier::Review => {
+        (Some(f), _) if f.tier == Tier::Review => {
             "review: not confirmed, so it is refused (Space confirms it)".into()
         }
-        Some(f) => format!("{}: no confirmation needed", tier_name(f.tier)),
-        None => String::new(),
+        (Some(f), _) => format!("{}: no confirmation needed", tier_name(f.tier)),
+        (None, _) => String::new(),
     };
     let status = format!(" item {}/{} · {status}", c.selected + 1, p.items.len());
     f.render_widget(
