@@ -105,6 +105,8 @@ pub const APT_REMOVAL_SET: &str = "apt-removal-set";
 
 /// `dpkg-query -W`'s format: name, version and status, tab-separated.
 const STATUS_FORMAT: &str = "-f=${Package}\\t${Version}\\t${db:Status-Abbrev}\\n";
+const FINGERPRINT_FORMAT: &str =
+    "-f=${Package}\\t${Version}\\t${db:Status-Abbrev}\\t${db-fsys:Last-Modified}\\n";
 
 /// The action's argv before apt-get: no `APT_CONFIG` from the caller's
 /// environment (the simulations run without it too) and no debconf prompts.
@@ -635,10 +637,11 @@ pub(crate) fn parse_simulation(out: &[u8]) -> Result<Vec<Removal>, String> {
             return Err(format!(
                 "apt would install or configure a package: {line:?}"
             ));
-        } else if let Some(s) = parse_summary(line)
-            && summary.replace(s).is_some()
-        {
-            return Err("apt-get printed two summary lines".into());
+        } else if line.ends_with(" not upgraded.") {
+            let s = parse_summary(line).ok_or_else(|| format!("cannot read {line:?}"))?;
+            if summary.replace(s).is_some() {
+                return Err("apt-get printed two summary lines".into());
+            }
         }
     }
     let (changed, to_remove) = summary.ok_or("apt-get printed no summary line")?;
@@ -710,19 +713,18 @@ fn parse_summary(line: &str) -> Option<(u64, u64)> {
     let (first, rest) = parts.split_first()?;
     let (last, middle) = rest.split_last()?;
     let mut changed = num(first.strip_suffix(" upgraded")?)?;
-    let (second, extra) = middle.split_first()?;
-    changed += num(second.strip_suffix(" newly installed")?)?;
-    for (k, p) in extra.iter().enumerate() {
-        let n = match (
-            k,
-            p.strip_suffix(" reinstalled"),
-            p.strip_suffix(" downgraded"),
-        ) {
-            (0, Some(n), _) => n,
-            (_, None, Some(n)) if k < 2 => n,
-            _ => return None,
-        };
-        changed += num(n)?;
+    let (second, mut extra) = middle.split_first()?;
+    changed = changed.checked_add(num(second.strip_suffix(" newly installed")?)?)?;
+    for suffix in [" reinstalled", " downgraded"] {
+        if let Some((field, rest)) = extra.split_first()
+            && let Some(n) = field.strip_suffix(suffix)
+        {
+            changed = changed.checked_add(num(n)?)?;
+            extra = rest;
+        }
+    }
+    if !extra.is_empty() {
+        return None;
     }
     Some((changed, num(last.strip_suffix(" to remove")?)?))
 }
@@ -1349,16 +1351,34 @@ fn check_removal(
     ))
 }
 
-/// For the plan fingerprint: FNV-1a (hex) of the name, version and status
-/// `dpkg-query` reports now for an `old-kernels` finding's packages, so a
-/// package upgraded, reinstalled or removed since the plan re-plans.
-/// `None` when they cannot be read.
+/// Include dpkg's filesystem modification time so a same-version reinstall
+/// can invalidate a plan. Its resolution is one second. Require one complete
+/// row for each package, including headers outside the modules directory.
 pub(crate) fn package_state(f: &Finding, ctx: &DetectContext) -> Option<String> {
     let (_, pkgs) = parse_action(f.action.argv.as_deref().unwrap_or_default())?;
     let dpkg = ctx.tool_command("dpkg-query")?;
-    let mut args = vec!["-W", STATUS_FORMAT];
-    args.extend(pkgs);
+    let mut args = vec!["-W", FINGERPRINT_FORMAT];
+    args.extend_from_slice(&pkgs);
     let out = run(ctx, &dpkg, &args, DPKG_TIMEOUT).ok()?;
+    let mut expected: BTreeSet<_> = pkgs.into_iter().collect();
+    for row in std::str::from_utf8(&out).ok()?.lines() {
+        let mut fields = row.split('\t');
+        let name = fields.next()?;
+        Version::parse(fields.next()?)?;
+        let status = fields.next()?;
+        let modified = fields.next()?;
+        if !expected.remove(name)
+            || !matches!(status, "ii " | "rc ")
+            || !modified.bytes().all(|b| b.is_ascii_digit())
+            || modified.parse::<i64>().ok()? <= 0
+            || fields.next().is_some()
+        {
+            return None;
+        }
+    }
+    if !expected.is_empty() {
+        return None;
+    }
     Some(format!("{:016x}", crate::plan::fnv1a(&out)))
 }
 
@@ -1539,10 +1559,18 @@ Remv libfoo1 [1.0-1]\nRemv libbar:i386 [2]\n";
         let reinstalled =
             b"0 upgraded, 0 newly installed, 0 reinstalled, 0 downgraded, 1 to remove and 0 not upgraded.\nRemv aa [1]\n";
         assert_eq!(parse_simulation(reinstalled).unwrap().len(), 1);
+        let downgraded =
+            b"0 upgraded, 0 newly installed, 0 downgraded, 1 to remove and 0 not upgraded.\nRemv aa [1]\n";
+        assert_eq!(parse_simulation(downgraded).unwrap().len(), 1);
 
         for bad in [
             &b""[..],
             b"Remv aa [1]\n",
+            b"0 upgraded, 0 newly installed, 0 downgraded, 0 downgraded, 0 to remove and 0 not upgraded.\n",
+            b"0 upgraded, 0 newly installed, 0 downgraded, 0 reinstalled, 0 to remove and 0 not upgraded.\n",
+            b"18446744073709551615 upgraded, 1 newly installed, 0 to remove and 0 not upgraded.\n",
+            b"0 upgraded, 18446744073709551615 newly installed, 1 reinstalled, 0 to remove and 0 not upgraded.\n",
+            b"0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\n0 upgraded, 0 newly installed, 0 downgraded, 0 downgraded, 0 to remove and 0 not upgraded.\n",
             b"1 upgraded, 0 newly installed, 1 to remove and 0 not upgraded.\nRemv aa [1]\n",
             b"0 upgraded, 1 newly installed, 1 to remove and 0 not upgraded.\nRemv aa [1]\n",
             b"0 upgraded, 0 newly installed, 2 to remove and 0 not upgraded.\nRemv aa [1]\n",

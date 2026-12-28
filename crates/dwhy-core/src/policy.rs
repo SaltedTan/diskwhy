@@ -221,6 +221,9 @@ fn check_scratch_path(p: &str) -> Result<(), &'static str> {
         return Err("must not contain NUL");
     }
     let rest = if let Some(rest) = p.strip_prefix("~/") {
+        if rest.starts_with('/') {
+            return Err("the path after ~/ must be relative");
+        }
         rest
     } else if p.starts_with('~') {
         return Err("only ~/ is expanded (not ~ alone or ~user)");
@@ -297,6 +300,7 @@ mod tests {
             ("[scratch]\npaths = [\"~\"]", "only ~/"),
             ("[scratch]\npaths = [\"/\"]", "below /"),
             ("[scratch]\npaths = [\"~/../x\"]", ".."),
+            ("[scratch]\npaths = [\"~//tmp/user\"]", "relative"),
             ("[scratch]\npaths = [\"a*/b\"]", "only at the end"),
             ("[scratch]\npaths = [\"*\"]", "prefix"),
             ("max_tier = ", "line 1"),

@@ -274,6 +274,55 @@ fn repository_inside_a_scratch_dir_is_found() {
 }
 
 #[test]
+fn process_paths_preserve_non_utf8_descendants() {
+    use std::os::unix::{ffi::OsStrExt, fs::symlink};
+    let (_t, b) = base();
+    let target = b.join("target");
+    let raw = target.join(std::ffi::OsStr::from_bytes(b"bad\xff"));
+    fs::create_dir_all(&raw).unwrap();
+    let dir = b.join("proc/10000001");
+    fs::create_dir_all(dir.join("fd")).unwrap();
+    symlink(&raw, dir.join("cwd")).unwrap();
+    symlink(raw.join("file (deleted)"), dir.join("fd/3")).unwrap();
+    let mut maps = b"1000-2000 r-xp 00000000 00:01 5    ".to_vec();
+    maps.extend_from_slice(raw.join("mapped file ").as_os_str().as_bytes());
+    maps.extend_from_slice(b"\n2000-3000 rw-p 00000000 00:01 6    /other\n");
+    fs::write(dir.join("maps"), maps).unwrap();
+    let procs = Processes::read_from(&b.join("proc"));
+    assert_eq!(procs.procs[0].cwd.as_ref(), Some(&raw));
+    for p in [raw.join("file"), raw.join("mapped file "), "/other".into()] {
+        assert!(procs.procs[0].open.contains(&p), "{procs:?}");
+    }
+    let (tier, g) = guards_with(&target, &target, &ctx(), &procs);
+    assert_eq!(tier, Tier::Blocked);
+    for name in ["in-use-cwd", "in-use-open"] {
+        assert_eq!(get(&g, name).status, GuardStatus::Block);
+    }
+}
+
+#[test]
+fn non_utf8_external_worktree_blocks_removing_its_main_repo() {
+    use std::os::unix::ffi::OsStrExt;
+    let (_t, b) = base();
+    let repo = pushed_repo(&b, "app");
+    let wt = b.join(std::ffi::OsStr::from_bytes(b"external\xff"));
+    let status = Command::new("git")
+        .args(["--no-optional-locks", "worktree", "add", "-q", "--detach"])
+        .arg(&wt)
+        .current_dir(&repo)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let (tier, g) = guards(&repo, &repo);
+    assert_eq!(tier, Tier::Blocked, "{g:?}");
+    assert_eq!(get(&g, "git-linked-worktrees").status, GuardStatus::Block);
+}
+
+#[test]
 fn linked_worktrees() {
     let (_t, b) = base();
     let repo = pushed_repo(&b, "app");

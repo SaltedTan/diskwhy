@@ -49,28 +49,7 @@ pub fn remove_tree(
     expect: Option<(u64, u64)>,
     mounts: &MountTable,
 ) -> Result<Removed, String> {
-    let names = components(path)?;
-    if let Some(m) = mounts
-        .mounts
-        .iter()
-        .find(|m| m.mount_point.starts_with(path))
-    {
-        return Err(format!(
-            "{} is a mount point inside it; refusing to cross a filesystem boundary",
-            m.mount_point.display()
-        ));
-    }
-    let (parent, name) = open_parent(path, &names)?;
-    let st = rustix::fs::statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW)
-        .map_err(|e| at(path, "cannot stat", e))?;
-    if let Some((dev, ino)) = expect
-        && (st.st_dev, st.st_ino) != (dev, ino)
-    {
-        return Err(format!(
-            "{} is not the inode the plan recorded; refusing",
-            path.display()
-        ));
-    }
+    let (parent, name, st) = checked_root(path, expect, mounts, crate::system::euid())?;
     let mut done = Removed::default();
     match FileType::from_raw_mode(st.st_mode) {
         FileType::Symlink => {
@@ -97,7 +76,100 @@ pub fn remove_tree(
     Ok(done)
 }
 
-/// The normal components of an absolute path; refuses `.`/`..` and paths
+fn checked_root<'a>(
+    path: &'a Path,
+    expect: Option<(u64, u64)>,
+    mounts: &MountTable,
+    uid: u32,
+) -> Result<(OwnedFd, &'a OsStr, Stat), String> {
+    let names = components(path)?;
+    if let Some(m) = mounts
+        .mounts
+        .iter()
+        .find(|m| m.mount_point.starts_with(path))
+    {
+        return Err(format!(
+            "{} is a mount point inside it; refusing to cross a filesystem boundary",
+            m.mount_point.display()
+        ));
+    }
+    let (parent, name) = open_parent(path, &names)?;
+    let st = rustix::fs::statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|e| at(path, "cannot stat", e))?;
+    if let Some((dev, ino)) = expect
+        && (st.st_dev, st.st_ino) != (dev, ino)
+    {
+        return Err(format!(
+            "{} is not the inode the plan recorded; refusing",
+            path.display()
+        ));
+    }
+    require_owner(&st, path, uid)?;
+    Ok((parent, name, st))
+}
+
+fn require_owner(st: &Stat, path: &Path, uid: u32) -> Result<(), String> {
+    if st.st_uid != uid {
+        return Err(format!(
+            "{} belongs to uid {}, expected uid {uid}",
+            path.display(),
+            st.st_uid
+        ));
+    }
+    Ok(())
+}
+
+/// Read-only preflight for both native commands and path removals. Unlike
+/// removal, inspection must never change permissions to gain access.
+pub(crate) fn check_ownership(
+    path: &Path,
+    expect: (u64, u64),
+    mounts: &MountTable,
+    uid: u32,
+) -> Result<(), String> {
+    let (parent, name, st) = checked_root(path, Some(expect), mounts, uid)?;
+    match FileType::from_raw_mode(st.st_mode) {
+        FileType::Symlink => Err(format!("{} is a symlink", path.display())),
+        FileType::Directory => check_contents(&parent, name, &st, path, uid),
+        _ => Ok(()),
+    }
+}
+
+fn check_contents(
+    parent: &OwnedFd,
+    name: &OsStr,
+    st: &Stat,
+    path: &Path,
+    uid: u32,
+) -> Result<(), String> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = rustix::fs::openat(parent, name, flags, Mode::empty())
+        .map_err(|e| at(path, "cannot inspect", e))?;
+    same_inode(&fd, st, path)?;
+    let mut buf = vec![MaybeUninit::<u8>::uninit(); 8192];
+    let mut dir = RawDir::new(&fd, &mut buf);
+    while let Some(ent) = dir.next() {
+        let ent = ent.map_err(|e| at(path, "cannot list", e))?;
+        let n = ent.file_name().to_bytes();
+        if n == b"." || n == b".." {
+            continue;
+        }
+        let name = OsStr::from_bytes(n);
+        let child = path.join(name);
+        let entry = rustix::fs::statat(&fd, name, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|e| at(&child, "cannot inspect", e))?;
+        if entry.st_dev != st.st_dev {
+            return Err(format!("{} is on another filesystem", child.display()));
+        }
+        require_owner(&entry, &child, uid)?;
+        if FileType::from_raw_mode(entry.st_mode) == FileType::Directory {
+            check_contents(&fd, name, &entry, &child, uid)?;
+        }
+    }
+    Ok(())
+}
+
+/// Normalizes interior dots in an absolute path, refusing `..` and paths
 /// less than two levels deep (`/`, `/home`).
 fn components(path: &Path) -> Result<Vec<&OsStr>, String> {
     if !path.is_absolute() {
@@ -156,9 +228,8 @@ fn open_dir_at(
     path: &Path,
 ) -> Result<OwnedFd, String> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let owned = st.st_uid == rustix::process::geteuid().as_raw();
     let fd = match rustix::fs::openat(parent, name, flags, Mode::empty()) {
-        Err(Errno::ACCESS) if owned => {
+        Err(Errno::ACCESS) => {
             // Grant ourselves access through an O_PATH descriptor of this
             // very inode (/proc/self/fd/N names it, not a path that a
             // symlink could replace), then open it again.
@@ -179,7 +250,7 @@ fn open_dir_at(
         r => r.map_err(|e| at(path, "cannot open", e))?,
     };
     same_inode(&fd, st, path)?;
-    if owned && st.st_mode & 0o300 != 0o300 {
+    if st.st_mode & 0o300 != 0o300 {
         let mode = Mode::from_raw_mode(st.st_mode & 0o7777) | Mode::RWXU;
         rustix::fs::fchmod(&fd, mode).map_err(|e| at(path, "cannot make writable", e))?;
     }
@@ -188,7 +259,7 @@ fn open_dir_at(
 
 fn same_inode(fd: &impl AsFd, st: &Stat, path: &Path) -> Result<(), String> {
     let now = rustix::fs::fstat(fd).map_err(|e| at(path, "cannot stat", e))?;
-    if (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino) {
+    if (now.st_dev, now.st_ino, now.st_uid) != (st.st_dev, st.st_ino, st.st_uid) {
         return Err(format!(
             "{} changed while it was being removed; stopped",
             path.display()
@@ -261,6 +332,7 @@ fn empty(
             Err(Errno::NOENT) => continue,
             Err(e) => return Err(at(&child, "cannot stat", e)),
         };
+        require_owner(&st, &child, crate::system::euid())?;
         if st.st_dev != dev {
             return Err(match classify(fd, name) {
                 Boundary::BtrfsSubvolume => format!(
@@ -385,10 +457,35 @@ mod tests {
     }
 
     #[test]
+    fn ownership_is_checked_at_the_root_and_inside_without_following_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap().join("target");
+        fs::create_dir(&root).unwrap();
+        let file = root.join("nested");
+        fs::write(&file, "keep").unwrap();
+        let st = rustix::fs::lstat(&root).unwrap();
+        let id = (st.st_dev, st.st_ino);
+        let mounts = MountTable::default();
+        let foreign = st.st_uid.wrapping_add(1);
+        let err = check_ownership(&root, id, &mounts, foreign).unwrap_err();
+        assert!(err.contains("belongs to uid"), "{err}");
+        // Inject a different expected owner for just the directory entries.
+        let (parent, name) = open_parent(&root, &components(&root).unwrap()).unwrap();
+        let err = check_contents(&parent, name, &st, &root, foreign).unwrap_err();
+        assert!(err.contains("nested belongs to uid"), "{err}");
+        std::os::unix::fs::symlink("/", root.join("link")).unwrap();
+        check_ownership(&root, id, &mounts, st.st_uid).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "keep");
+    }
+
+    #[test]
     fn shallow_or_relative_paths_are_refused() {
-        for p in ["/", "/home", "relative/path", "/home/../etc", "/./home"] {
+        for p in ["/", "/home", "relative/path", "/home/me/../etc", "/./home"] {
             assert!(components(Path::new(p)).is_err(), "{p}");
         }
-        assert_eq!(components(Path::new("/home/me")).unwrap().len(), 2);
+        assert_eq!(
+            components(Path::new("/home/./me")).unwrap(),
+            [OsStr::new("home"), OsStr::new("me")]
+        );
     }
 }

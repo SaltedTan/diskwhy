@@ -39,6 +39,9 @@ use crate::tree::{Markers, NodeId, ScanTree, TreeNode};
 /// The guard that blocks a finding whose live root differs from the measured root.
 const CHANGED_SINCE_SCAN: &str = "changed-since-scan";
 
+pub(crate) const MISSING_PACKAGES: &str =
+    "cannot verify kernel packages and their dpkg modification times";
+
 /// A plan expires this long after it is made.
 pub const TTL_SECS: i64 = 3600;
 
@@ -226,6 +229,12 @@ pub fn build(
             add_changed_guard(&mut f.guards, detail);
             f.tier = Tier::Blocked;
         } else if let Some(fingerprint) = fingerprint {
+            if f.detector == "old-kernels" && fingerprint.packages.is_none() {
+                add_changed_guard(&mut f.guards, MISSING_PACKAGES.into());
+                f.tier = Tier::Blocked;
+                blocked.push(f);
+                continue;
+            }
             let scan_root_dev = scan_root_dev(tree, &f.path, fingerprint.dev);
             items.push(PlanItem {
                 finding: f,

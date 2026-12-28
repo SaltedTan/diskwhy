@@ -219,7 +219,7 @@ pub fn doctor() -> DoctorReport {
     let mut notes = Vec::new();
     if root {
         notes.push(
-            "running as root: every directory is readable; other users' files are still never removed without --all-users"
+            "running as root: user cleanup targets and their contents must still belong to the effective uid (0)"
                 .to_string(),
         );
     } else {

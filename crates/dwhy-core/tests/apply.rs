@@ -852,7 +852,15 @@ fn the_plans_action_and_tier_are_not_trusted() {
 fn gone_or_now_blocked_findings_are_skipped() {
     let (_t, b) = base();
     let found = fixture(&b);
-    let plan = make_plan(&b, found.clone());
+    let mut plan = make_plan(&b, found.clone());
+    let planned = &mut plan
+        .items
+        .iter_mut()
+        .find(|i| i.finding.detector == "user-cache")
+        .unwrap()
+        .finding
+        .action;
+    planned.text = "planned-only".into();
     // The cache is no longer detected; the target is blocked by a detector.
     let mut fresh: Vec<Finding> = found
         .into_iter()
@@ -863,6 +871,8 @@ fn gone_or_now_blocked_findings_are_skipped() {
     let get = |d: &str| &checks.iter().find(|c| c.item.detector == d).unwrap().item;
     assert_eq!(get("user-cache").outcome, ApplyOutcome::Skipped);
     assert!(get("user-cache").detail.starts_with("gone"));
+    assert_eq!(get("user-cache").action.text, "planned-only");
+    assert!(checks.iter().all(|c| !c.dispatched && !c.ready()));
     assert_eq!(get("cargo-target").outcome, ApplyOutcome::Skipped);
     assert!(get("cargo-target").detail.starts_with("blocked"));
 }
@@ -1052,6 +1062,130 @@ fn execute_skips_replaced_roots_for_commands_and_path_removal() {
             .count(),
         2
     );
+}
+
+#[test]
+fn ownership_preflight_blocks_both_forms_of_user_cleanup_when_a_mount_appears() {
+    let (_t, b) = base();
+    let mut found = fixture(&b);
+    found.truncate(2);
+    let marker = b.join("ran");
+    found[1].action = Action {
+        kind: ActionKind::Command,
+        text: "mark dispatch".into(),
+        argv: Some(vec!["touch".into(), marker.to_str().unwrap().into()]),
+    };
+    let plan = make_plan(&b, found.clone());
+    let mut checks = evaluate(&b, &plan, found, &policy(Tier::Rebuildable, &[]));
+    assert_eq!(checks.len(), 2);
+    assert!(checks.iter().all(Check::ready));
+    let table = MountTable::parse(&format!(
+        "36 35 98:0 / {0}/cache/file rw - ext4 /dev/sdb1 rw\n37 35 98:0 / {0}/target/file rw - ext4 /dev/sdb1 rw\n",
+        b.display()
+    ));
+    let mut audit = Audit::open(&b.join("audit.jsonl")).unwrap();
+    apply::execute(&plan, &mut checks, &mut audit, &table, &env(), &mut |_| {});
+    for c in checks {
+        assert!(!c.dispatched);
+        assert_eq!(c.item.outcome, ApplyOutcome::Skipped);
+        assert!(
+            c.item
+                .guards
+                .iter()
+                .any(|g| g.name == "ownership" && g.status == GuardStatus::Block)
+        );
+    }
+    assert!(b.join("cache/file").exists());
+    assert!(!marker.exists());
+}
+
+#[test]
+fn git_cleanup_ignores_inherited_repository_selection() {
+    const MARKER: &str = "DWHY_TEST_INHERIT_GIT_ENV";
+    if std::env::var_os(MARKER).is_none() {
+        let (_temp, other) = base();
+        git(&other, &["init", "-q"]);
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "git_cleanup_ignores_inherited_repository_selection",
+            ])
+            .env(MARKER, "1")
+            .env("GIT_DIR", other.join(".git"))
+            .env("GIT_WORK_TREE", &other)
+            .env("GIT_INDEX_FILE", other.join(".git/index"))
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+        return;
+    }
+    let (_t, b) = base();
+    let repo = b.join("repo");
+    let admin = repo.join(".git/worktrees");
+    fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    fs::create_dir_all(&admin).unwrap();
+    let recorded = b.join("selected");
+    let mut f = finding("git-worktree", &admin, Tier::Rebuildable);
+    // Record the repository that would be pruned without removing anything.
+    f.action = Action {
+        kind: ActionKind::Command,
+        text: "check git repository".into(),
+        argv: Some(vec![
+            "sh".into(), "-c".into(),
+            r#"test -z "$GIT_INDEX_FILE" && test "$GIT_OPTIONAL_LOCKS$GIT_TERMINAL_PROMPT" = 00 &&
+               git --no-optional-locks -c core.fsmonitor=false -C "$1" rev-parse --show-toplevel > "$2""#.into(),
+            "sh".into(), repo.to_str().unwrap().into(), recorded.to_str().unwrap().into(),
+        ]),
+    };
+    let plan = make_plan(&b, vec![f.clone()]);
+    let mut checks = evaluate(&b, &plan, vec![f], &policy(Tier::Rebuildable, &[]));
+    assert!(checks[0].ready(), "{:?}", checks[0].item);
+    let mut audit = Audit::open(&b.join("audit.jsonl")).unwrap();
+    apply::execute(
+        &plan,
+        &mut checks,
+        &mut audit,
+        &no_mounts(),
+        &env(),
+        &mut |_| {},
+    );
+    assert_eq!(checks[0].item.outcome, ApplyOutcome::Removed);
+    assert_eq!(
+        fs::read_to_string(recorded).unwrap().trim_end(),
+        repo.to_str().unwrap()
+    );
+}
+
+#[test]
+fn failed_spawn_is_not_a_dispatched_cleanup() {
+    let (_t, b) = base();
+    let mut found = fixture(&b);
+    found.truncate(1);
+    found[0].action = Action {
+        kind: ActionKind::Command,
+        text: "missing tool".into(),
+        argv: Some(vec![b.join("absent").to_str().unwrap().into()]),
+    };
+    let plan = make_plan(&b, found.clone());
+    let mut checks = evaluate(&b, &plan, found, &Policy::default());
+    assert!(checks[0].ready());
+    let mut audit = Audit::open(&b.join("audit.jsonl")).unwrap();
+    apply::execute(
+        &plan,
+        &mut checks,
+        &mut audit,
+        &no_mounts(),
+        &env(),
+        &mut |_| {},
+    );
+    assert_eq!(checks[0].item.outcome, ApplyOutcome::Failed);
+    assert!(checks[0].item.detail.contains("cannot run"));
+    assert!(!checks[0].dispatched);
 }
 
 #[test]
@@ -2104,6 +2238,8 @@ fn read_audit_log_limits_and_orders_newest_first() {
         old_line("2026-11-02T00:00:01Z", "end", Some("removed"), "/b"),
         String::new(),
         "not json at all".to_string(),
+        old_line("2026-11-03T00:00:00Z", "start", None, "/foreign")
+            .replace("diskwhy/v1", "other/v2"),
         old_line("2026-11-03T00:00:00Z", "end", Some("failed"), "/c"),
         old_line("not a time", "end", Some("skipped"), "/d"),
     ]
@@ -2115,7 +2251,7 @@ fn read_audit_log_limits_and_orders_newest_first() {
     };
     let all = apply::read_audit_log(&log, apply::AUDIT_DEFAULT_LIMIT, &e).unwrap();
     assert!(!all.missing);
-    assert_eq!(all.malformed_lines, 2);
+    assert_eq!(all.malformed_lines, 3);
     assert_eq!((all.total, all.omitted), (5, 0));
     assert_eq!(paths(&all), ["/d", "/c", "/b", "/b", "/a"]);
     assert_eq!(all.records[2].event, AuditEvent::End);

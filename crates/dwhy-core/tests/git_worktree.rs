@@ -206,7 +206,17 @@ fn stale_prunable_locked_and_fresh_worktrees() {
     assert_eq!(f.action.kind, ActionKind::Command);
     assert_eq!(
         f.action.argv.as_deref().unwrap(),
-        ["git", "-C", s(&r), "worktree", "remove", s(&old)]
+        [
+            "git",
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "-C",
+            s(&r),
+            "worktree",
+            "remove",
+            s(&old)
+        ]
     );
     assert!(!f.action.text.contains("--force"));
     assert_eq!(
@@ -230,7 +240,16 @@ fn stale_prunable_locked_and_fresh_worktrees() {
     assert_eq!(p.tier, Tier::Review);
     assert_eq!(
         p.action.argv.as_deref().unwrap(),
-        ["git", "-C", s(&r), "worktree", "prune"]
+        [
+            "git",
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "-C",
+            s(&r),
+            "worktree",
+            "prune"
+        ]
     );
     assert!(p.bytes > 0, "admin dir of wt-gone");
     assert!(p.reason.starts_with("1 worktree of"), "{}", p.reason);
@@ -300,7 +319,17 @@ fn worktrees_scanned_without_their_repos() {
     assert_eq!(paths, [s(&a_old), s(&b_old)]);
     assert_eq!(
         found[1].action.argv.as_deref().unwrap(),
-        ["git", "-C", s(&b), "worktree", "remove", s(&b_old)]
+        [
+            "git",
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "-C",
+            s(&b),
+            "worktree",
+            "remove",
+            s(&b_old)
+        ]
     );
 
     // The same worktrees from the root: each repo is read once.
@@ -397,6 +426,28 @@ locked moved to USB\nprunable gitdir file points to non-existent location\n";
     assert_eq!(e[2].locked.as_deref(), Some("moved to USB"));
     assert!(e[2].prunable.is_some());
     assert!(parse_porcelain("worktree /x/bare.git\nbare\n")[0].bare);
+}
+
+#[test]
+fn one_failed_repository_marks_git_coverage_incomplete_even_with_results() {
+    let (_t, root) = tmp();
+    let good = repo_named(&root, "good");
+    let bad = repo_named(&root, "broken");
+    let old = worktree(&good, &root, "wt-old", 2);
+    age_tree(&old, 30);
+    let _fresh = worktree(&bad, &root, "wt-fresh", 2);
+    fs::rename(bad.join(".git/HEAD"), bad.join(".git/HEAD.saved")).unwrap();
+
+    let (found, runs) = detect::run_with(
+        &scan_tree(&root),
+        &ctx(Some("/usr/bin/git")),
+        &dwhy_core::detectors::registry(),
+        Some(&["git-worktree".into()]),
+    );
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].path, s(&old));
+    let run = runs.iter().find(|r| r.name == "git-worktree").unwrap();
+    assert!(run.error.as_ref().unwrap().contains(s(&bad)));
 }
 
 #[test]
