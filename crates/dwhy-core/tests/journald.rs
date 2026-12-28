@@ -283,8 +283,9 @@ fn a_file_started_over_14_days_ago_counts_though_written_since() {
     let (_t, b) = base();
     let j = journal_root(&b);
     let started = j.join(MID).join(archived("system", 1, 20));
-    write(&started, 2 * MIB, 3);
-    write(&j.join(MID).join(corrupt("system", 2, 20)), 2 * MIB, 3);
+    let newest = j.join(MID).join(corrupt("system", 2, 20));
+    write(&started, 2 * MIB, 4);
+    write(&newest, 2 * MIB, 3);
     let found = detect(&b, &b);
     assert_eq!(found.len(), 1, "{found:?}");
     let f = &found[0];
@@ -294,7 +295,7 @@ fn a_file_started_over_14_days_ago_counts_though_written_since() {
         f.reason
     );
     assert!(f.reason.contains("last written 3 days ago"), "{}", f.reason);
-    assert_eq!(f.last_modified, Some(rfc3339(mtime(&started))));
+    assert_eq!(f.last_modified, Some(rfc3339(mtime(&newest))));
 }
 
 #[test]

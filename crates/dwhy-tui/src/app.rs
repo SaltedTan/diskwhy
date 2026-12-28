@@ -1044,12 +1044,8 @@ impl PlanView {
                         c.layout = None;
                         c.actions_visible = false;
                     }
-                    Some(_) => {
-                        return ConfirmKey::Message(
-                            "only review items need a confirmation; this one goes ahead".into(),
-                        );
-                    }
-                    None => {}
+                    // Leave the status visible, including any policy refusal.
+                    _ => {}
                 }
                 return ConfirmKey::None;
             }

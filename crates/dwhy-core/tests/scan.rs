@@ -620,7 +620,9 @@ fn unaccounted_is_df_used_minus_scanned_when_root_is_the_mount() {
         })
     };
 
-    let rep = account::build_scan_report(&res, &mounts, &env(false), &stats);
+    let mut caller = env(false);
+    caller.exe = "/opt/Sean's tools/dwhy".into();
+    let rep = account::build_scan_report(&res, &mounts, &caller, &stats);
     assert_eq!(rep.fs.len(), 1);
     let f = &rep.fs[0];
     assert!(f.full_coverage);
@@ -629,7 +631,7 @@ fn unaccounted_is_df_used_minus_scanned_when_root_is_the_mount() {
     assert!(f.unaccounted_large);
     let rerun = f.rerun.as_deref().unwrap();
     assert!(
-        rerun.starts_with("sudo /usr/local/bin/dwhy scan "),
+        rerun.starts_with(r"sudo '/opt/Sean'\''s tools/dwhy' scan "),
         "{rerun}"
     );
     assert!(rerun.contains(r.file_name().unwrap().to_str().unwrap()));
@@ -730,6 +732,29 @@ fn scan_with(roots: &[PathBuf], mounts: &MountTable, one_filesystem: bool) -> Sc
         ..opts()
     };
     scan::scan(roots, &o, mounts, &Progress::default()).unwrap()
+}
+
+#[test]
+fn same_device_file_bind_is_skipped_in_both_modes() {
+    let t = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(t.path()).unwrap();
+    let bind = root.join("alias");
+    // A bind alias does not raise st_nlink. Use two single-link files.
+    write_file(&bind, 4096);
+    write_file(&root.join("original"), 4096);
+    let (ma, mi) = dev_of(&root);
+    let mounts = MountTable::parse(&format!(
+        "2 1 {ma}:{mi} /original {} rw - ext4 /dev/fake rw\n",
+        bind.display()
+    ));
+    for one_filesystem in [true, false] {
+        let res = scan_with(std::slice::from_ref(&root), &mounts, one_filesystem);
+        assert_eq!(res.totals().files, 1);
+        assert_eq!(res.totals().apparent, 4096);
+        assert_eq!(res.skipped_mounts.len(), 1);
+        assert_eq!(res.skipped_mounts[0].path, bind);
+        assert_eq!(res.skipped_mounts[0].reason, SkipReason::BindMount);
+    }
 }
 
 #[test]

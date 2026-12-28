@@ -139,6 +139,59 @@ fn images_unused_by_any_container() {
 }
 
 #[test]
+fn omitted_reference_counts_are_unknown_not_zero() {
+    let mut body: serde_json::Value =
+        serde_json::from_slice(include_bytes!("data/docker-system-df.json")).unwrap();
+    body["Images"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("Containers");
+    body["Volumes"][2]["UsageData"]
+        .as_object_mut()
+        .unwrap()
+        .remove("RefCount");
+    body["Volumes"][3]["UsageData"]["RefCount"] = (-1).into();
+    let df = docker::parse_system_df(&serde_json::to_vec(&body).unwrap()).unwrap();
+    let ctx = ctx_with(Source::fixed(Snapshot {
+        df,
+        info: Info::default(),
+    }));
+    let tree = ScanTree::default();
+    let images = by_path(DockerImage.detect(&tree, &ctx).unwrap());
+    assert!(!images.contains_key("docker://image/app:latest"));
+    assert!(!images.contains_key("docker://image/counted:never"));
+    assert!(images["docker://image/ci-runner:local"].is_reclaimable());
+    let volumes = DockerVolume.detect(&tree, &ctx).unwrap();
+    assert_eq!(volumes.len(), 1);
+    assert_eq!(volumes[0].path, "docker://volume/app_data");
+    assert!(volumes[0].is_advice());
+}
+
+#[test]
+fn an_unidentified_volume_can_be_explained_but_not_selected() {
+    use dwhy_core::{detectors, plan, probes::postgres_wal};
+
+    for created in ["", "invalid", "0001-01-01T00:00:00Z"] {
+        let mut snap = snapshot(true);
+        snap.df.volumes.as_mut().unwrap()[2].created_at = created.into();
+        let ctx = ctx_with(Source::fixed(snap.clone()));
+        let found = by_path(DockerVolume.detect(&ScanTree::default(), &ctx).unwrap());
+        let orphan = &found["docker://volume/orphan_pg"];
+        assert!(orphan.is_advice(), "{created:?}");
+        assert!(orphan.action.argv.is_none());
+        assert!(!postgres_wal::applies_to(orphan));
+        assert!(postgres_wal::applies_to(&found["docker://volume/app_data"]));
+        assert_eq!(detectors::object_id(&snap, &orphan.path), None);
+        let selection = plan::Selection {
+            tier: Some(Tier::Review),
+            ..Default::default()
+        };
+        let (selected, _) = plan::select(vec![orphan.clone()], &selection).unwrap();
+        assert!(selected.is_empty());
+    }
+}
+
+#[test]
 fn build_cache_older_than_a_week() {
     let found = DockerBuildCache
         .detect(&ScanTree::default(), &ctx())
@@ -181,6 +234,19 @@ fn build_cache_older_than_a_week() {
         ]
     );
     assert_eq!(f.last_modified.as_deref(), Some("2026-11-04T13:12:35Z"));
+}
+
+#[test]
+fn a_bad_last_use_timestamp_is_not_a_never_used_cache_record() {
+    let mut snap = snapshot(true);
+    let records = snap.df.build_cache.as_mut().unwrap();
+    records[0].last_used_at = Some("not a timestamp".into());
+    records[2].last_used_at = None;
+    let ctx = ctx_with(Source::fixed(snap));
+    let found = DockerBuildCache.detect(&ScanTree::default(), &ctx).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].bytes, 200_000_000);
+    assert_eq!(found[0].last_modified, None);
 }
 
 #[test]

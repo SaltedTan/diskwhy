@@ -3,6 +3,9 @@
 //!
 //! For a filesystem finding:
 //!
+//! - `ownership`: a user cleanup target or its contents belong to another
+//!   uid, ownership cannot be established, or a mount lies below the target
+//!   (for direct removal, at the target too).
 //! - `in-use-cwd`: a process has its working directory inside it.
 //! - `in-use-open`: a process has a file inside it open, mapped, or as its
 //!   executable. For snap-specific checks, see the Snap revisions decision
@@ -87,6 +90,7 @@ use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io::{self, ErrorKind};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use rustix::fs::{self, AtFlags, FileType, StatxFlags};
@@ -96,7 +100,7 @@ use crate::detect::DetectContext;
 use crate::gitcmd::Git;
 use crate::mounts::MountTable;
 use crate::plan::{self, Measured};
-use crate::report::{Finding, GuardResult, GuardStatus, Tier};
+use crate::report::{ActionKind, Finding, GuardResult, GuardStatus, Tier};
 use crate::tree::{Markers, ScanTree};
 
 /// Most processes or repositories named in one guard's detail.
@@ -170,14 +174,12 @@ impl Processes {
                 if let Ok(fds) = std::fs::read_dir(dir.join("fd")) {
                     open.extend(fds.flatten().filter_map(|fd| read_link(&fd.path())));
                 }
-                if let Ok(maps) = std::fs::read_to_string(dir.join("maps")) {
-                    for line in maps.lines() {
-                        // address perms offset dev inode path
-                        if let Some(p) = line.splitn(6, char::is_whitespace).nth(5) {
-                            let p = strip_deleted(p.trim());
-                            if p.starts_with('/') {
-                                open.push(PathBuf::from(p));
-                            }
+                if let Ok(maps) = std::fs::read(dir.join("maps")) {
+                    for line in maps.split(|&b| b == b'\n') {
+                        // Only the pathname can contain a slash. Keep its
+                        // original bytes, including any trailing spaces.
+                        if let Some(i) = line.iter().position(|&b| b == b'/') {
+                            open.push(strip_deleted(&line[i..]).into());
                         }
                     }
                 }
@@ -256,13 +258,12 @@ fn live_userspace_process(dir: &Path) -> bool {
 /// and anonymous inodes are not paths.
 fn read_link(p: &Path) -> Option<PathBuf> {
     let t = std::fs::read_link(p).ok()?;
-    let s = t.to_str()?;
-    let s = strip_deleted(s);
-    s.starts_with('/').then(|| PathBuf::from(s))
+    t.is_absolute()
+        .then(|| strip_deleted(t.as_os_str().as_bytes()).into())
 }
 
-fn strip_deleted(s: &str) -> &str {
-    s.strip_suffix(" (deleted)").unwrap_or(s)
+fn strip_deleted(s: &[u8]) -> &OsStr {
+    OsStr::from_bytes(s.strip_suffix(b" (deleted)").unwrap_or(s))
 }
 
 /// Runs the guards on every finding: appends their results and moves a
@@ -394,6 +395,7 @@ pub fn check(findings: &mut [Finding], tree: &ScanTree, ctx: &DetectContext, pro
             (*r, state)
         })
         .collect();
+    let mounts = OnceCell::new();
     let snap_processes = OnceCell::new();
     let snap_mount_evidence = OnceCell::new();
     for (f, root_change) in findings.iter_mut().zip(root_changes) {
@@ -414,6 +416,16 @@ pub fn check(findings: &mut [Finding], tree: &ScanTree, ctx: &DetectContext, pro
             if let Some(detail) = root_change {
                 plan::add_changed_guard(&mut results, detail);
             } else {
+                if let Measured::Inode(dev, ino) = plan::measured(&f.path, f.file_identity, tree)
+                    && let Some(block) = ownership_block(f, (dev, ino), || {
+                        mounts
+                            .get_or_init(|| read_mountinfo(Path::new("/proc/self/mountinfo")))
+                            .as_ref()
+                            .map_err(|e| format!("cannot check mount boundaries: {e}"))
+                    })
+                {
+                    results.push(block);
+                }
                 if f.detector == "old-kernels" {
                     results.push(crate::detectors::removal_set_guard(
                         f,
@@ -440,6 +452,41 @@ pub fn check(findings: &mut [Finding], tree: &ScanTree, ctx: &DetectContext, pro
             f.tier = Tier::Blocked;
         }
     }
+}
+
+/// System managers operate on their own stores. User commands (including
+/// Cargo and Git) get the same ownership check as direct path removals,
+/// except that their target may itself be a mount point.
+pub(crate) fn ownership_block<'a>(
+    f: &Finding,
+    inode: (u64, u64),
+    mounts: impl FnOnce() -> Result<&'a MountTable, String>,
+) -> Option<GuardResult> {
+    if f.action.kind == ActionKind::Advice
+        || (f.action.kind == ActionKind::Command
+            && matches!(
+                f.detector.as_str(),
+                "apt-cache" | "journald" | "old-kernels" | "snap-revisions"
+            ))
+    {
+        return None;
+    }
+    mounts()
+        .and_then(|table| {
+            crate::remove::check_ownership(
+                Path::new(&f.path),
+                inode,
+                table,
+                crate::system::euid(),
+                f.action.kind == ActionKind::Command,
+            )
+        })
+        .err()
+        .map(|detail| GuardResult {
+            name: "ownership".into(),
+            status: GuardStatus::Block,
+            detail,
+        })
 }
 
 /// Whether the git guards apply: not to tool-managed caches and tool
@@ -755,9 +802,8 @@ impl<'a> SnapMountEvidence<'a> {
 
 fn read_mountinfo(path: &Path) -> io::Result<MountTable> {
     let bytes = std::fs::read(path)?;
-    let text = String::from_utf8_lossy(&bytes);
-    let table = MountTable::parse(&text);
-    if table.mounts.len() != text.lines().count() {
+    let table = MountTable::parse_bytes(&bytes);
+    if table.mounts.len() != bytes.split_inclusive(|b| *b == b'\n').count() {
         return Err(io::Error::new(ErrorKind::InvalidData, "invalid mountinfo"));
     }
     Ok(table)
@@ -1168,7 +1214,8 @@ fn linked_worktrees(git_dir: &Path) -> Vec<PathBuf> {
         let Some(text) = crate::detectors::read_head(&e.path().join("gitdir"), 4096) else {
             continue;
         };
-        let p = PathBuf::from(String::from_utf8_lossy(&text).trim());
+        let path = text.strip_suffix(b"\n").unwrap_or(&text);
+        let p = PathBuf::from(OsStr::from_bytes(path));
         let p = if p.is_absolute() {
             p
         } else {
@@ -1185,7 +1232,7 @@ fn linked_worktrees(git_dir: &Path) -> Vec<PathBuf> {
 }
 
 /// Resolves `.` and `..` without touching the filesystem.
-fn normalize(p: &Path) -> PathBuf {
+pub(crate) fn normalize(p: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
     for c in p.components() {
@@ -1407,4 +1454,41 @@ fn container_mount(volume: &str, ctx: &DetectContext) -> GuardResult {
 
 fn commits(n: usize) -> String {
     format!("{n} commit{}", if n == 1 { "" } else { "s" })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_native_commands_accept_a_mounted_root_and_none_accept_nested_mounts() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap().join("cache");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let st = plan::stat_nofollow(&root).unwrap();
+        let blocked = |kind: &str, mounted: &[&Path]| {
+            let f: Finding = serde_json::from_value(serde_json::json!({
+                "id": "f", "detector": "user-cache", "path": root, "bytes": 1,
+                "tier": "regenerable", "reason": "", "guards": [],
+                "action": { "kind": kind, "text": "", "argv": ["true"] },
+                "recovery": { "cost": "", "how": null },
+            }))
+            .unwrap();
+            let table = MountTable::parse(
+                &mounted
+                    .iter()
+                    .map(|p| format!("36 35 98:0 / {} rw - ext4 /dev/sdb1 rw\n", p.display()))
+                    .collect::<String>(),
+            );
+            ownership_block(&f, (st.st_dev, st.st_ino), || Ok(&table)).is_some()
+        };
+        let nested = root.join("sub");
+        assert!(!blocked("command", &[&root]));
+        assert!(blocked("remove_path", &[&root]));
+        for kind in ["command", "remove_path"] {
+            assert!(!blocked(kind, &[]), "{kind}");
+            assert!(blocked(kind, &[&nested]), "{kind}");
+            assert!(blocked(kind, &[&root, &nested]), "{kind}");
+        }
+    }
 }

@@ -7,8 +7,8 @@
 //! * Renaming, removing, or changing the meaning or unit of a field needs a
 //!   new schema version (`diskwhy/v2`).
 //!
-//! All sizes are bytes. "Allocated" means `st_blocks * 512` (what deleting
-//! frees); "apparent" means `st_size` of non-directories (directories count
+//! All sizes are bytes. "Allocated" means `st_blocks * 512` and can include blocks
+//! kept alive by other links. "Apparent" means `st_size` of non-directories (directories count
 //! 0, as in GNU du >= 9.2). Paths are UTF-8 strings. A filesystem path
 //! can be rendered lossily.
 
@@ -297,7 +297,9 @@ pub struct DetectorRun {
     /// Findings it reported before the nesting rule was applied.
     pub findings: u64,
     pub elapsed_ms: u64,
-    /// Set when the detector ran but failed (e.g. the Docker daemon did not answer).
+    /// Set when the detector ran but failed (e.g. the Docker daemon did not
+    /// answer) or covered only part of the scan (e.g. git could not list one
+    /// repository's worktrees); `findings` then counts what it did find.
     #[serde(default)]
     pub error: Option<String>,
 }
@@ -369,7 +371,8 @@ pub struct DirEntry {
     pub depth: u32,
     pub allocated: u64,
     pub apparent: u64,
-    /// Files (non-directories) below this directory, recursively.
+    /// Regular files in this subtree, capped at u32::MAX. Each hardlinked
+    /// file counts once under its lexicographically first scanned path.
     pub files: u64,
 }
 
@@ -423,7 +426,9 @@ pub enum SkipReason {
     OtherFilesystem,
     /// A virtual filesystem (proc, sysfs, ...); never entered.
     Virtual,
-    /// A bind mount of the same filesystem; never entered, to avoid double counting.
+    /// A bind mount (directory or file) of the same filesystem; never entered
+    /// or counted, to avoid double counting. A scan root at or below one is
+    /// still scanned.
     BindMount,
     /// A btrfs subvolume, not mounted on its own, that is a snapshot or
     /// read-only; never entered, even when crossing filesystems. A snapshot
@@ -845,10 +850,10 @@ pub struct Fingerprint {
     /// and creation time. Docker build cache has no object ID for fingerprinting.
     pub docker_id: Option<String>,
     /// For an `old-kernels` finding: FNV-1a (64-bit, hex) of the name,
-    /// version and status `dpkg-query` reports for the action's packages,
-    /// so a package upgraded, reinstalled or removed since the plan
-    /// re-plans. Absent for other findings, when dpkg could not be read,
-    /// and in plans written before it existed.
+    /// version, status and filesystem modification time reported by
+    /// `dpkg-query` for each package. A same-version reinstall is visible
+    /// when that timestamp changes (one-second resolution). Absent for
+    /// other findings and for plans written before package fingerprints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub packages: Option<String>,
 }
@@ -956,8 +961,8 @@ pub struct ApplyItem {
     /// The tier detected at apply time (the plan's when the finding is gone).
     pub tier: Tier,
     pub bytes: u64,
-    /// The action run or that would run: the one detected at apply time,
-    /// never taken from the plan file.
+    /// Only freshly detected actions can run. For a skipped row without
+    /// a matching detection, this describes the planned action instead.
     pub action: Action,
     pub outcome: ApplyOutcome,
     /// Why it was skipped or refused, what failed, or what was removed.
@@ -1039,7 +1044,8 @@ pub struct AuditReport {
     pub total: u64,
     /// Records left out by `--limit` (the oldest ones).
     pub omitted: u64,
-    /// Lines that are not an audit record (cut short or edited); skipped.
+    /// Lines that are not a `diskwhy/v1` audit record (cut short, edited or
+    /// with another `schema`); skipped.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub malformed_lines: u64,
     /// The newest records, newest first (the reverse of file order).
@@ -1104,7 +1110,8 @@ pub struct SnapshotDir {
     pub path: String,
     pub allocated: u64,
     pub apparent: u64,
-    /// Files (non-directories) below it, recursively.
+    /// Regular files in this subtree, capped at u32::MAX. Each hardlinked
+    /// file counts once under its lexicographically first scanned path.
     pub files: u64,
 }
 
@@ -1605,13 +1612,13 @@ mod tests {
             None,
             SummaryLimits {
                 max_findings: 10,
-                max_dirs: 4,
+                max_dirs: 5,
                 max_depth: 2,
             },
         );
         let kept: Vec<&str> = r.scan.dirs.iter().map(|d| d.path.as_str()).collect();
-        assert_eq!(kept, ["/r", "/r/a", "/r/a/b", "/s"]);
-        assert_eq!(r.scan.dirs_omitted, Some(3));
+        assert_eq!(kept, ["/r", "/r/a", "/r/a/b", "/s", "/r/x"]);
+        assert_eq!(r.scan.dirs_omitted, Some(2));
 
         // Roots win over larger deeper directories.
         let mut r = report(vec![], dirs);

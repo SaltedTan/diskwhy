@@ -201,10 +201,18 @@ impl Fx {
 D='{d}'
 case "$1" in
 -W)
+  format=$2
   shift 2
   if [ $# -eq 0 ]; then cat "$D/rows"; exit 0; fi
   for p in "$@"; do
-    awk -F '\t' -v p="$p" '$1 == p {{ print; f = 1 }} END {{ exit !f }}' "$D/rows" || exit 1
+    row=$(awk -F '\t' -v p="$p" '$1 == p {{ print; f = 1 }} END {{ exit !f }}' "$D/rows") || exit 1
+    case "$format" in
+      *'${{db-fsys:Last-Modified}}'*)
+        modified=1700000000
+        if [ -f "$D/modified-$p" ]; then modified=$(cat "$D/modified-$p"); fi
+        printf '%s\t%s\n' "$row" "$modified" ;;
+      *) printf '%s\n' "$row" ;;
+    esac
   done
   ;;
 -L)
@@ -1229,6 +1237,19 @@ fn plan_and_apply_purge_one_version_and_skip_it_once_its_packages_change() {
     // The fake removed nothing.
     assert!(fx.modules(9).exists());
 
+    // Only a header package was reinstalled, with the same name, version and
+    // status. No file in the modules directory changed.
+    let modified = fx.data.join(format!("modified-linux-headers-{}", uname(9)));
+    fs::write(&modified, "1700000001").unwrap();
+    let checks = evaluate(&fx, &confirmed);
+    assert_eq!(checks[0].item.outcome, ApplyOutcome::Skipped);
+    assert!(
+        checks[0].item.detail.contains("packages"),
+        "{}",
+        checks[0].item.detail
+    );
+    fs::remove_file(modified).unwrap();
+
     // A package of the version upgraded in place since the plan.
     fx.row(
         &format!("linux-modules-nvidia-595-open-{}", uname(9)),
@@ -1243,6 +1264,87 @@ fn plan_and_apply_purge_one_version_and_skip_it_once_its_packages_change() {
         "{}",
         checks[0].item.detail
     );
+}
+
+#[test]
+fn package_installation_evidence_is_required_at_plan_and_apply() {
+    let fx = Fx::new(FULL);
+    let mut plan = select(&fx, 9, &idle());
+    let confirmed = Policy {
+        confirm: vec![plan.items[0].finding.id.clone()],
+        ..Policy::default()
+    };
+    let modified = fx.data.join(format!("modified-linux-headers-{}", uname(9)));
+    for value in ["", "0", "-1", "123junk"] {
+        fs::write(&modified, value).unwrap();
+        let blocked = select(&fx, 9, &idle());
+        assert!(blocked.items.is_empty(), "{blocked:?}");
+        assert_eq!(blocked.blocked.len(), 1);
+        assert!(
+            blocked.blocked[0]
+                .guards
+                .iter()
+                .any(|guard| guard.status == GuardStatus::Block && guard.detail.contains("dpkg")),
+            "{blocked:?}"
+        );
+    }
+    let tree = scan_tree(&fx.root);
+    let cx = fx.ctx();
+    let fresh = fx.detector(12).detect(&tree, &cx).unwrap();
+    // Even a plan without a recorded package hash cannot match an
+    // unavailable live fingerprint.
+    for expected in [plan.items[0].fingerprint.packages.clone(), None] {
+        plan.items[0].fingerprint.packages = expected;
+        let checks = apply::evaluate(&plan, fresh.clone(), &tree, &cx, &idle(), &confirmed);
+        assert_eq!(checks[0].item.outcome, ApplyOutcome::Skipped);
+        assert!(
+            checks[0].item.detail.contains("dpkg"),
+            "{}",
+            checks[0].item.detail
+        );
+        assert!(!checks[0].dispatched);
+    }
+}
+
+#[test]
+fn stopping_during_the_last_apt_simulation_prevents_purge() {
+    let fx = Fx::new(FULL);
+    let plan = select(&fx, 9, &idle());
+    let confirmed = Policy {
+        confirm: vec![plan.items[0].finding.id.clone()],
+        ..Policy::default()
+    };
+    let tree = scan_tree(&fx.root);
+    let cx = fx.ctx();
+    let fresh = fx.detector(12).detect(&tree, &cx).unwrap();
+    let mut checks = apply::evaluate(&plan, fresh, &tree, &cx, &idle(), &confirmed);
+    assert!(checks[0].ready(), "{:?}", checks[0].item);
+    let before = fx.simulated().len();
+    let mut audit = Audit::open(&fx.data.join("audit.jsonl")).unwrap();
+    let env = Env {
+        host: "host".into(),
+        uid: 0,
+        now: || "2026-11-24T00:00:00Z".to_string(),
+        invocation: None,
+    };
+    let errors = apply::execute_until(
+        &plan,
+        &mut checks,
+        &mut audit,
+        &MountTable::default(),
+        &env,
+        &mut |_| {},
+        apply::ExecuteOptions {
+            stop: &|| fx.simulated().len() > before,
+            isolate_commands: false,
+        },
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(fx.simulated().len() > before);
+    assert_eq!(checks[0].item.outcome, ApplyOutcome::Skipped);
+    assert_eq!(checks[0].item.detail, apply::NOT_RUN_STOPPED);
+    assert!(!checks[0].dispatched);
+    assert!(!fx.data.join("ran").exists());
 }
 
 #[test]

@@ -417,6 +417,12 @@ fn decide(
         return c;
     }
     let now = plan::fingerprint(f, tree, ctx);
+    if f.detector == "old-kernels" && now.packages.is_none() {
+        return skip(format!(
+            "changed since the plan: {}",
+            plan::MISSING_PACKAGES
+        ));
+    }
     let diff = plan::differences(&item.fingerprint, &now);
     if !diff.is_empty() {
         return skip(format!("changed since the plan: {}", diff.join(", ")));
@@ -627,8 +633,8 @@ pub fn read_audit_log(path: &Path, limit: usize, env: &Env) -> Result<AuditRepor
             continue;
         }
         match serde_json::from_slice::<AuditRecord>(line) {
-            Ok(rec) => records.push(rec),
-            Err(_) => report.malformed_lines += 1,
+            Ok(rec) if rec.schema == SCHEMA => records.push(rec),
+            _ => report.malformed_lines += 1,
         }
     }
     report.total = records.len() as u64;
@@ -768,6 +774,16 @@ fn run(
     if (options.stop)() {
         return (ApplyOutcome::Skipped, NOT_RUN_STOPPED.into());
     }
+    if let (Some(f), Some(inode)) = (&c.fresh, c.inode)
+        && let Some(block) = guard::ownership_block(f, inode, || Ok(mounts))
+    {
+        let detail = format!("blocked by ownership: {}; not run", block.detail);
+        item.guards.push(block);
+        return (ApplyOutcome::Skipped, detail);
+    }
+    if (options.stop)() {
+        return (ApplyOutcome::Skipped, NOT_RUN_STOPPED.into());
+    }
     // `apt-removal-set` again, just before the purge: an earlier purge in
     // this apply may have changed what this one removes.
     if item.action.kind == ActionKind::Command
@@ -812,12 +828,29 @@ fn run(
                 return (ApplyOutcome::Failed, "the command has no argv".into());
             };
             let mut command = Command::new(prog);
-            command.args(args).current_dir("/").stdin(Stdio::null());
+            if item.detector == "git-worktree" {
+                crate::gitcmd::isolate(&mut command);
+            }
+            command
+                .args(args)
+                .current_dir("/")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
             if options.isolate_commands {
                 command.process_group(0);
             }
+            // The last apt simulation can take seconds. A stop during
+            // that check must still prevent dispatch.
+            if (options.stop)() {
+                return (ApplyOutcome::Skipped, NOT_RUN_STOPPED.into());
+            }
+            let child = match command.spawn() {
+                Ok(child) => child,
+                Err(e) => return (ApplyOutcome::Failed, format!("cannot run {prog}: {e}")),
+            };
             c.dispatched = true;
-            match command.output() {
+            match child.wait_with_output() {
                 Ok(out) if out.status.success() => {
                     (ApplyOutcome::Removed, format!("ran {}", item.action.text))
                 }

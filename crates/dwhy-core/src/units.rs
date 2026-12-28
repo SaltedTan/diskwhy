@@ -8,9 +8,10 @@ pub fn parse_size(s: &str) -> Result<u64, String> {
         .find(|c: char| !(c.is_ascii_digit() || c == '.'))
         .unwrap_or(t.len());
     let (num, unit) = t.split_at(split);
-    let n: f64 = num
-        .parse()
-        .map_err(|_| format!("invalid size {s:?} (try 100M or 1G)"))?;
+    let (whole, fraction) = num.split_once('.').unwrap_or((num, ""));
+    if (whole.is_empty() && fraction.is_empty()) || fraction.contains('.') {
+        return Err(format!("invalid size {s:?} (try 100M or 1G)"));
+    }
     let mult: u64 = match unit.trim().to_ascii_uppercase().as_str() {
         "" | "B" => 1,
         "K" | "KB" | "KIB" => 1 << 10,
@@ -19,10 +20,21 @@ pub fn parse_size(s: &str) -> Result<u64, String> {
         "T" | "TB" | "TIB" => 1 << 40,
         _ => return Err(format!("invalid size unit in {s:?} (use K, M, G or T)")),
     };
-    if !n.is_finite() || n < 0.0 {
-        return Err(format!("invalid size {s:?}"));
+    // Multiply the decimal fraction from right to left. Only the carry
+    // (always less than mult) and the tenths digit are needed for rounding.
+    let (mut carry, mut tenths) = (0, 0);
+    for digit in fraction.bytes().rev() {
+        let product = u64::from(digit - b'0') * mult + carry;
+        carry = product / 10;
+        tenths = product % 10;
     }
-    Ok((n * mult as f64).round() as u64)
+    let whole = if whole.is_empty() { "0" } else { whole };
+    whole
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(mult))
+        .and_then(|n| n.checked_add(carry + u64::from(tenths >= 5)))
+        .ok_or_else(|| format!("size {s:?} is too large"))
 }
 
 /// Compact binary size: `0B`, `512B`, `4.0K`, `182.4G`, `1.2T`.
@@ -116,6 +128,29 @@ mod tests {
         assert_eq!(parse_size("10mb"), Ok(10 << 20));
         assert!(parse_size("ten").is_err());
         assert!(parse_size("5X").is_err());
+    }
+
+    #[test]
+    fn sizes_are_rounded_once_without_saturation() {
+        assert_eq!(parse_size("9007199254740993"), Ok(9_007_199_254_740_993));
+        assert_eq!(parse_size("18446744073709551615"), Ok(u64::MAX));
+        assert_eq!(parse_size(".5"), Ok(1));
+        assert_eq!(parse_size("1."), Ok(1));
+        assert_eq!(parse_size("1.0004882812499999999999999999999K"), Ok(1024));
+        assert_eq!(parse_size("1.00048828125K"), Ok(1025));
+        assert_eq!(
+            parse_size(".99999999999999999999999999999999T"),
+            Ok(1 << 40)
+        );
+        for s in [
+            ".",
+            "1..0",
+            "18446744073709551616",
+            "18446744073709551615.5",
+            "16777216T",
+        ] {
+            assert!(parse_size(s).is_err(), "{s}");
+        }
     }
 
     #[test]

@@ -246,9 +246,22 @@ fn missing_or_bad_dates_fall_back_to_the_record_mtime() {
     file(&t.join("files/x"), 2 * MB);
     fs::create_dir_all(t.join("info")).unwrap();
     let info = t.join("info/x.trashinfo");
-    fs::write(&info, "[Trash Info]\nPath=/x\nDeletionDate=garbage\n").unwrap();
-    // Written just now: recent.
-    assert_eq!(detect(home)[0].tier, Tier::Blocked);
+    for date in [
+        "garbage",
+        "2000-01-01T00:00:00garbage",
+        "2000-01-01T0:0:0",
+        "+2000-01-01T00:00:00",
+        "2001-02-29T00:00:00",
+    ] {
+        fs::write(
+            &info,
+            format!("[Trash Info]\nPath=/x\nDeletionDate={date}\n"),
+        )
+        .unwrap();
+        let found = detect(home);
+        assert_eq!(found[0].tier, Tier::Blocked, "{date}");
+        assert_eq!(found[0].guards[0].name, "recent-delete");
+    }
     // Written long ago: old.
     let old = SystemTime::now() - Duration::from_secs(60 * 86_400);
     fs::File::open(&info).unwrap().set_modified(old).unwrap();

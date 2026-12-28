@@ -22,8 +22,9 @@ from the installed binary, not from memory.
   or `~`: the full report can be very large. Narrow it with `--tier`, `--max-findings` or
   `--depth`.
 - A finding from `scan` carries detector guards only. An empty `guards` list does not
-  mean the git, process and container guards passed. Run `dwhy explain ID|PATH --json`
-  or `dwhy plan` to check the real state before calling anything safe to remove.
+  mean the git, process and container guards passed. Run `dwhy explain PATH --json` on
+  the finding's path or use `dwhy plan` before calling anything safe to remove.
+  `dwhy explain ID --json` requires a saved snapshot that lists the ID.
 - For space that keeps growing, find the cause before proposing deletions:
   `dwhy watch PATH --for 60s --json` for live growth, `dwhy diff --json` against a
   `dwhy scan --snapshot` baseline, and `dwhy explain` on what grew. A probe such as

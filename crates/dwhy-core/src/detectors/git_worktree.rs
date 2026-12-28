@@ -11,11 +11,11 @@
 //! so a worktree whose name is not valid UTF-8 is measured exactly:
 //!
 //! - **stale**: the worktree is in the scan and nothing in it was written for
-//!   [`STALE_DAYS`] days. Action: `git -C <repo> worktree remove <path>`,
+//!   [`STALE_DAYS`] days. Action: `git --no-optional-locks -c core.fsmonitor=false -C <repo> worktree remove <path>`,
 //!   never `--force`, so git itself refuses a worktree with changes; the M2
 //!   guards (`git-unpublished`, `git-dirty`) decide whether it is safe.
 //! - **prunable**: git reports its directory gone. One finding per repo in
-//!   the scan, whatever its size, with `git -C <repo> worktree prune`, which
+//!   the scan, whatever its size, with `git --no-optional-locks -c core.fsmonitor=false -C <repo> worktree prune`, which
 //!   removes only the bookkeeping git keeps for missing worktrees.
 //! - **locked** (`git worktree lock`): reported as `blocked` with a `locked`
 //!   guard, never offered, since someone locked it on purpose.
@@ -156,8 +156,20 @@ impl Detector for GitWorktree {
         tree: &ScanTree,
         ctx: &DetectContext,
     ) -> Result<Vec<Candidate>, String> {
+        let (found, error) = self.detect_with_coverage(tree, ctx);
+        if let Some(error) = error {
+            return Err(error);
+        }
+        Ok(found)
+    }
+
+    fn detect_with_coverage(
+        &self,
+        tree: &ScanTree,
+        ctx: &DetectContext,
+    ) -> (Vec<Candidate>, Option<String>) {
         let Some(git) = ctx.tool_command("git") else {
-            return Ok(Vec::new());
+            return (Vec::new(), None);
         };
         let mut out = Vec::new();
         let mut errors = Vec::new();
@@ -167,19 +179,14 @@ impl Detector for GitWorktree {
         };
         for repo_dir in repos_with_worktrees(tree) {
             if ctx.cancel.is_canceled() {
-                return Err(crate::gitcmd::CANCELED.into());
+                return (Vec::new(), Some(crate::gitcmd::CANCELED.into()));
             }
             match list(run, &repo_dir) {
                 Ok(entries) => out.extend(self.findings(tree, ctx, &git, &repo_dir, &entries)),
                 Err(e) => errors.push(format!("{}: {e}", repo_dir.display())),
             }
         }
-        // A repo git cannot read (e.g. owned by another user) is skipped; it
-        // is an error only when no repo could be read at all.
-        if out.is_empty() && !errors.is_empty() {
-            return Err(errors.join("; "));
-        }
-        Ok(out)
+        (out, (!errors.is_empty()).then(|| errors.join("; ")))
     }
 }
 
@@ -257,6 +264,9 @@ fn list(git: Git<'_>, repo: &Path) -> Result<Vec<WorktreeEntry>, String> {
 fn git_action(git: &str, repo: &Path, args: &[&str]) -> Action {
     let mut argv = vec![
         git.to_string(),
+        "--no-optional-locks".into(),
+        "-c".into(),
+        "core.fsmonitor=false".into(),
         "-C".into(),
         repo.to_string_lossy().into_owned(),
     ];

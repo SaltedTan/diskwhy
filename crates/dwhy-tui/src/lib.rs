@@ -578,6 +578,40 @@ mod tests {
         Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
     }
 
+    #[test]
+    fn space_keeps_the_configured_refusal_and_zero_estimate() {
+        use dwhy_core::report::ApplyOutcome;
+        let fixture = Crates::new();
+        let file = fixture.base.join("policy.toml");
+        std::fs::write(&file, r#"max_tier = "regenerable""#).unwrap();
+        let mut opts = fixture.options();
+        opts.policy = dwhy_core::policy::PolicyConfig::load_from(None, Some(&file)).unwrap();
+        let mut app = fixture.open_plan(&opts, opts.clone(), 1);
+        let mut term = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        for c in ['x', ' '] {
+            assert!(!app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)));
+            term.draw(|f| ui::draw(f, &mut app)).unwrap();
+            let screen = term.backend().to_string();
+            assert!(screen.contains("rebuildable: refused"), "{screen}");
+            assert!(screen.contains("frees ≈ 0B"), "{screen}");
+        }
+        assert!(!app.on_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE)));
+        let result = app
+            .take_apply()
+            .unwrap()
+            .run(Processes::default, &apply::Env::from_system())
+            .unwrap();
+        assert_eq!(result.would_free, 0);
+        let item = &result.report.items[0];
+        assert_eq!(item.outcome, ApplyOutcome::Refused);
+        assert!(
+            item.detail.contains("policy max_tier regenerable"),
+            "{}",
+            item.detail
+        );
+        assert!(!fixture.base.join("started").exists());
+    }
+
     /// `q` while a plan build's guards run git: the loop returns at once,
     /// and the git child, still running in the detached worker, is killed.
     #[test]

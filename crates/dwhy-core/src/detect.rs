@@ -249,6 +249,19 @@ pub trait Detector: Send + Sync {
         ctx: &DetectContext,
     ) -> Result<Vec<Candidate>, String>;
 
+    /// Return successful candidates alongside any coverage error. A partial
+    /// run must not establish the absence of a finding in a snapshot.
+    fn detect_with_coverage(
+        &self,
+        tree: &ScanTree,
+        ctx: &DetectContext,
+    ) -> (Vec<Candidate>, Option<String>) {
+        match self.detect_candidates(tree, ctx) {
+            Ok(found) => (found, None),
+            Err(e) => (Vec::new(), Some(e)),
+        }
+    }
+
     fn detect(&self, tree: &ScanTree, ctx: &DetectContext) -> Result<Vec<Finding>, String> {
         self.detect_candidates(tree, ctx)
             .map(|found| found.into_iter().map(|c| c.finding).collect())
@@ -569,16 +582,12 @@ pub fn run_candidates(
             Some(_) if status == DetectorAvailability::Unavailable => {}
             Some(d) => {
                 let start = Instant::now();
-                let result = d.detect_candidates(tree, ctx);
+                let (found, error) = d.detect_with_coverage(tree, ctx);
                 run.ran = true;
                 run.elapsed_ms = start.elapsed().as_millis() as u64;
-                match result {
-                    Ok(found) => {
-                        run.findings = found.len() as u64;
-                        all.extend(found);
-                    }
-                    Err(e) => run.error = Some(e),
-                }
+                run.error = error;
+                run.findings = found.len() as u64;
+                all.extend(found);
             }
         }
         runs.push(run);

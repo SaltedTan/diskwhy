@@ -23,7 +23,6 @@ use std::fs;
 use std::io;
 use std::mem::MaybeUninit;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,7 +30,7 @@ use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 use rustix::fd::OwnedFd;
-use rustix::fs::{AtFlags, FileType, Mode, OFlags, RawDir, Stat};
+use rustix::fs::{AtFlags, FileType, OFlags, RawDir, Stat};
 use rustix::io::Errno;
 
 use crate::mounts::{self, BtrfsSubvolInfo, MountTable};
@@ -161,8 +160,9 @@ impl std::error::Error for ScanError {}
 
 /// Makes each root absolute without following a symlink in its last
 /// component, and drops roots already covered by another root. A root in a
-/// btrfs snapshot or read-only subvolume below another root is kept: the
-/// walk of the outer root skips that subvolume.
+/// btrfs snapshot or read-only subvolume below another root, or at or below
+/// a same-device bind mount there, is kept: the walk of the outer root skips
+/// those.
 pub fn prepare_roots(paths: &[PathBuf], one_filesystem: bool) -> Result<Vec<PathBuf>, ScanError> {
     prepare_roots_with(
         paths,
@@ -170,7 +170,7 @@ pub fn prepare_roots(paths: &[PathBuf], one_filesystem: bool) -> Result<Vec<Path
         &|| MountTable::read().ok(),
         &mounts::mount_id,
         &mounts::btrfs_subvol_info,
-        &|p| fs::symlink_metadata(p).ok().map(|m| m.dev()),
+        &|p| lstat(p).ok().map(|m| m.st_dev),
     )
 }
 
@@ -190,11 +190,11 @@ fn prepare_roots_with(
             path: p.clone(),
             source,
         })?;
-        let md = fs::symlink_metadata(&abs).map_err(|source| ScanError::Root {
+        let md = lstat(&abs).map_err(|source| ScanError::Root {
             path: p.clone(),
             source,
         })?;
-        out.push((abs, md.dev()));
+        out.push((abs, md.st_dev));
     }
     Ok(drop_covered(
         out,
@@ -222,21 +222,39 @@ fn drop_covered(
     let mut table: Option<Option<MountTable>> = None;
     for (p, dev) in out {
         let covered = kept.iter().any(|(k, kdev)| {
-            p.starts_with(k)
-                && (!one_filesystem
-                    || *kdev == dev
-                    || table
-                        .get_or_insert_with(read_mounts)
-                        .as_ref()
-                        .is_some_and(|t| in_nested_subvolume(t, k, &p, dev, mount_id)))
+            if !p.starts_with(k) {
+                return false;
+            }
+            let mounts = table.get_or_insert_with(read_mounts).as_ref();
+            // Even with crossing enabled a same-device bind is skipped.
+            // Check the entire route, including a bind above the inner root.
+            if let Some(t) = mounts {
+                let device = |a: &Path| {
+                    if a == p {
+                        Some(dev)
+                    } else if a == k {
+                        Some(*kdev)
+                    } else {
+                        dev_of(a)
+                    }
+                };
+                for a in p.ancestors().take_while(|&a| a != k) {
+                    if let Some(m) = t.at(a)
+                        && (one_filesystem
+                            || m.is_virtual()
+                            || device(a)
+                                .zip(a.parent().and_then(device))
+                                .is_none_or(|(d, parent)| d == parent))
+                    {
+                        return false;
+                    }
+                }
+            }
+            (!one_filesystem
+                || *kdev == dev
+                || mounts.is_some_and(|t| in_nested_subvolume(t, k, &p, dev, mount_id)))
                 && (*kdev == dev
-                    || !in_skipped_subvolume(
-                        table.get_or_insert_with(read_mounts).as_ref(),
-                        (k, *kdev),
-                        (&p, dev),
-                        subvol_info,
-                        dev_of,
-                    ))
+                    || !in_skipped_subvolume(mounts, (k, *kdev), (&p, dev), subvol_info, dev_of))
         });
         if !covered {
             kept.push((p, dev));
@@ -435,6 +453,7 @@ struct Shared<'a> {
     opts: &'a ScanOptions,
     mounts: &'a MountTable,
     mount_points: HashSet<&'a Path>,
+    mount_parents: HashSet<&'a Path>,
     mount_id: MountId<'a>,
     subvol_info: SubvolInfo<'a>,
     /// Devices found to be reached through a given btrfs mount: nested
@@ -468,6 +487,11 @@ impl<'a> Shared<'a> {
                 .mounts
                 .iter()
                 .map(|m| m.mount_point.as_path())
+                .collect(),
+            mount_parents: mounts
+                .mounts
+                .iter()
+                .filter_map(|m| m.mount_point.parent())
                 .collect(),
             mount_id,
             subvol_info,
@@ -676,7 +700,8 @@ fn is_dir(st: &Stat) -> bool {
 }
 
 fn lstat(path: &Path) -> io::Result<Stat> {
-    Ok(rustix::fs::lstat(path)?)
+    let fd = mounts::open_nofollow(path, OFlags::PATH)?;
+    Ok(rustix::fs::fstat(fd)?)
 }
 
 /// Counts for one non-directory entry.
@@ -996,13 +1021,14 @@ fn common_ancestor(nodes: &[TreeNode], mut a: NodeId, mut b: NodeId) -> Option<N
     Some(a)
 }
 
-/// Opens a directory without following a symlink that may have replaced it.
-fn open_dir(path: &Path) -> Result<OwnedFd, Errno> {
-    rustix::fs::open(
-        path,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
+/// The worker must list the same directory the parent measured.
+fn open_dir(path: &Path, expected: &Stat) -> Result<OwnedFd, Errno> {
+    let fd = mounts::open_nofollow(path, OFlags::RDONLY | OFlags::DIRECTORY)?;
+    let actual = rustix::fs::fstat(&fd)?;
+    if (actual.st_dev, actual.st_ino) != (expected.st_dev, expected.st_ino) {
+        return Err(Errno::STALE);
+    }
+    Ok(fd)
 }
 
 thread_local! {
@@ -1029,7 +1055,7 @@ fn walk_dir(sh: &Shared<'_>, path: PathBuf, st: &Stat, depth: u32, parent: u32) 
     // Hardlinked entries, and their names back to back.
     let mut linked: Vec<PendingLink> = Vec::new();
     let mut linked_names: Vec<u8> = Vec::new();
-    match open_dir(&path) {
+    match open_dir(&path, st) {
         Err(e) => {
             if is_perm(e) {
                 sh.unreadable.lock().unwrap().push(UnreadableRecord {
@@ -1047,6 +1073,8 @@ fn walk_dir(sh: &Shared<'_>, path: PathBuf, st: &Stat, depth: u32, parent: u32) 
         Ok(fd) => {
             let mut denied = 0u64;
             let mut seen = 0u64;
+            // Avoid constructing a path for every ordinary file in the scan.
+            let has_mounts = sh.mount_parents.contains(path.as_path());
             // One getdents buffer per worker thread. It is only borrowed
             // while this loop runs, which makes no rayon calls, so a nested
             // walk_dir on the same thread never sees it borrowed.
@@ -1081,6 +1109,13 @@ fn walk_dir(sh: &Shared<'_>, path: PathBuf, st: &Stat, depth: u32, parent: u32) 
                     };
                     let child_dev = cst.st_dev;
                     let ft = FileType::from_raw_mode(cst.st_mode);
+                    if has_mounts && child_dev == dev && ft != FileType::Directory {
+                        let child = path.join(OsStr::from_bytes(nb));
+                        if let Some(reason) = sh.crosses_boundary(&child, child_dev, dev) {
+                            sh.skip(child, dev, reason);
+                            continue;
+                        }
+                    }
                     markers.insert(Markers::for_entry(
                         nb,
                         ft == FileType::RegularFile,
@@ -1176,6 +1211,7 @@ fn walk_dir(sh: &Shared<'_>, path: PathBuf, st: &Stat, depth: u32, parent: u32) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::MetadataExt;
     use std::sync::atomic::AtomicUsize;
 
     /// A btrfs filesystem at /mnt/b with a subvolume also mounted on its own
@@ -1232,6 +1268,96 @@ mod tests {
         let mounts = MountTable::parse(TABLE);
         let progress = Progress::default();
         shared(&opts, &mounts, &progress).crosses_boundary(Path::new(path), dev, parent_dev)
+    }
+
+    #[test]
+    fn explicit_roots_at_or_below_a_same_device_bind_are_kept() {
+        let t = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(t.path()).unwrap();
+        let bind = root.join("shared");
+        let child = bind.join("project");
+        fs::create_dir_all(&child).unwrap();
+        fs::write(child.join("data"), b"payload").unwrap();
+        let dev = fs::metadata(&root).unwrap().dev();
+        let table = MountTable::parse(&format!(
+            "2 1 {}:{} /elsewhere {} rw - ext4 /dev/fake rw\n",
+            rustix::fs::major(dev),
+            rustix::fs::minor(dev),
+            bind.display()
+        ));
+        for one_filesystem in [true, false] {
+            for inner in [&bind, &child] {
+                let paths = prepare_roots_with(
+                    &[inner.clone(), root.clone(), child.clone()],
+                    one_filesystem,
+                    &|| Some(table.clone()),
+                    &mount_id,
+                    &subvol_info,
+                    &|_| Some(dev),
+                )
+                .unwrap();
+                assert_eq!(paths, [root.clone(), inner.clone()]);
+                let opts = ScanOptions {
+                    one_filesystem,
+                    threads: 2,
+                    ..Default::default()
+                };
+                let res = scan(&paths, &opts, &table, &Progress::default()).unwrap();
+                assert_eq!(res.skipped_mounts[0].path, bind);
+                assert_eq!(res.roots[0].totals.files, 0);
+                assert_eq!(res.roots[1].totals.apparent, 7);
+            }
+        }
+    }
+
+    #[test]
+    fn cross_filesystems_covers_an_explicit_root_on_another_device() {
+        let roots = vec![("/mnt/b".into(), 28), ("/mnt/b/mounted".into(), 32)];
+        let kept = |one_filesystem| {
+            drop_covered(
+                roots.clone(),
+                one_filesystem,
+                &|| Some(MountTable::parse(TABLE)),
+                &mount_id,
+                &subvol_info,
+                &|_| None,
+            )
+        };
+        assert_eq!(kept(false), [PathBuf::from("/mnt/b")]);
+        assert_eq!(
+            kept(true),
+            [PathBuf::from("/mnt/b"), "/mnt/b/mounted".into()]
+        );
+    }
+
+    #[test]
+    fn queued_walk_rejects_a_swapped_ancestor_and_a_replacement_directory() {
+        let t = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(t.path()).unwrap();
+        let parent = root.join("parent");
+        let child = parent.join("child");
+        fs::create_dir_all(&child).unwrap();
+        fs::write(child.join("file"), b"data").unwrap();
+        let recorded = lstat(&child).unwrap();
+        let moved = root.join("moved");
+        fs::rename(&parent, &moved).unwrap();
+        // The link still reaches the original inode, so checking only its
+        // identity would let a symlink ancestor through.
+        std::os::unix::fs::symlink(&moved, &parent).unwrap();
+        let check = || {
+            let opts = ScanOptions::default();
+            let table = MountTable::default();
+            let progress = Progress::default();
+            let sh = shared(&opts, &table, &progress);
+            walk_dir(&sh, child.clone(), &recorded, 0, NO_PARENT);
+            assert_eq!(sh.error_count.load(Ordering::Relaxed), 1);
+            assert_eq!(progress.entries.load(Ordering::Relaxed), 0);
+        };
+        check();
+        fs::remove_file(&parent).unwrap();
+        fs::create_dir_all(&child).unwrap();
+        fs::write(child.join("different"), b"other").unwrap();
+        check();
     }
 
     #[test]

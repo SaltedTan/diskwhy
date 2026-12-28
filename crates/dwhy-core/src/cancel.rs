@@ -1,6 +1,7 @@
 //! Cancelling the read-only child processes a scan or a plan build runs
 //! (git, `docker exec … psql`), so that a caller which abandons its worker
-//! thread (the TUI, when the person quits mid-scan) leaves no child behind.
+//! thread (the TUI, when the person quits mid-scan) or whose request is
+//! cancelled (the MCP server) leaves no child behind.
 //!
 //! [`Cancel::cancel`] kills every child still running under the token and
 //! stops new ones from starting. It never waits for them, so quitting stays
@@ -13,12 +14,14 @@
 //! [`Cancel::cancel`] signals it.
 
 use std::collections::HashSet;
+use std::fs::File;
 use std::io::{self, Read};
+use std::os::fd::OwnedFd;
 use std::process::{Command, ExitStatus, Output, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use rustix::event::{PollFd, PollFlags, poll};
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process, waitid};
 
 /// Shared by every clone: cancelling one cancels them all. A token starts
@@ -102,48 +105,97 @@ pub(crate) fn output(
         }
         state.children.insert(pid);
     }
-    let out = drain(child.stdout.take(), max_output);
-    let err = drain(child.stderr.take(), max_output);
-    let exited = wait_unreaped(Pid::from_child(&child), timeout);
-    if !matches!(exited, Ok(true)) {
+    let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let streams = [
+        (OwnedFd::from(child.stdout.take().unwrap()), &mut stdout),
+        (OwnedFd::from(child.stderr.take().unwrap()), &mut stderr),
+    ];
+    let result = drain(streams, max_output, cancel, deadline).and_then(|()| {
+        match wait_unreaped(Pid::from_child(&child), deadline) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(RunError::Timeout),
+            Err(e) => Err(RunError::Wait(e)),
+        }
+    });
+    if result.is_err() {
         // Still unreaped, so the PID is still this child's.
         let _ = child.kill();
     }
     let canceled = cancel.unregister(pid);
     let status = child.wait();
-    // A killed child's pipes may be held open by its own children: the
-    // readers are not waited for then.
     if canceled {
         return Err(RunError::Canceled);
     }
-    match exited {
-        Ok(true) => {}
-        Ok(false) => return Err(RunError::Timeout),
-        Err(e) => return Err(RunError::Wait(e)),
-    }
+    result?;
     let status: ExitStatus = status.map_err(RunError::Wait)?;
     Ok(Output {
         status,
-        stdout: out.join().unwrap_or_default(),
-        stderr: err.join().unwrap_or_default(),
+        stdout,
+        stderr,
     })
 }
 
-/// Reads up to `max` bytes on a thread of its own.
-fn drain(r: Option<impl Read + Send + 'static>, max: u64) -> JoinHandle<Vec<u8>> {
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(r) = r {
-            let _ = r.take(max).read_to_end(&mut buf);
+/// A descendant can keep either pipe open after the direct child exits.
+/// Poll both so the same deadline and cancellation cover every read. These
+/// are private pipes with a single reader, so readiness cannot be stolen.
+fn drain(
+    streams: [(OwnedFd, &mut Vec<u8>); 2],
+    max: u64,
+    cancel: &Cancel,
+    deadline: Option<Instant>,
+) -> Result<(), RunError> {
+    if max == 0 {
+        return Ok(());
+    }
+    let mut streams = Vec::from(streams.map(|(fd, buf)| (File::from(fd).take(max), buf)));
+    let mut bytes = [0; 8192];
+    while !streams.is_empty() {
+        if cancel.is_canceled() {
+            return Err(RunError::Canceled);
         }
-        buf
-    })
+        let mut delay = Duration::from_millis(20);
+        if let Some(end) = deadline {
+            let remaining = end.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(RunError::Timeout);
+            }
+            delay = delay.min(remaining);
+        }
+        let mut fds: Vec<_> = streams
+            .iter()
+            .map(|(pipe, _)| PollFd::new(pipe.get_ref(), PollFlags::IN))
+            .collect();
+        match poll(&mut fds, Some(&delay.try_into().unwrap())) {
+            Ok(0) | Err(rustix::io::Errno::INTR) => continue,
+            Err(e) => return Err(RunError::Wait(e.into())),
+            Ok(_) => {}
+        }
+        let mut ready = [false; 2];
+        for (i, fd) in fds.iter().enumerate() {
+            ready[i] = !fd.revents().is_empty();
+        }
+        for i in (0..streams.len()).rev() {
+            if ready[i] {
+                let (pipe, buf) = &mut streams[i];
+                let n = match pipe.read(&mut bytes) {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    r => r.map_err(RunError::Wait)?,
+                };
+                buf.extend_from_slice(&bytes[..n]);
+                if n == 0 || pipe.limit() == 0 {
+                    streams.swap_remove(i);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Waits for the child `pid` to exit without reaping it (`WNOWAIT`):
 /// `Ok(false)` when `timeout` passed first.
-fn wait_unreaped(pid: Pid, timeout: Option<Duration>) -> io::Result<bool> {
-    let deadline = timeout.map(|t| Instant::now() + t);
+fn wait_unreaped(pid: Pid, deadline: Option<Instant>) -> io::Result<bool> {
     let mut options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
     if deadline.is_some() {
         options |= WaitIdOptions::NOHANG;
@@ -269,6 +321,44 @@ pub(crate) mod tests {
         let other = Cancel::default();
         output(&mut Command::new(&script), &other, None, u64::MAX).unwrap();
         assert!(marker.exists());
+    }
+
+    #[test]
+    fn inherited_pipes_are_bounded_by_timeout_and_cancellation() {
+        let cancel = Cancel::default();
+        let start = Instant::now();
+        let result = output(
+            Command::new("sh").args(["-c", "sleep 4 & exit 0"]),
+            &cancel,
+            Some(Duration::from_millis(150)),
+            u64::MAX,
+        );
+        assert!(matches!(result, Err(RunError::Timeout)), "{result:?}");
+        assert!(start.elapsed() < Duration::from_secs(3));
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("wrapper");
+        let worker = {
+            let cancel = cancel.clone();
+            let file = file.clone();
+            std::thread::spawn(move || {
+                output(
+                    Command::new("sh")
+                        .args(["-c", r#"echo $$ > "$1"; sleep 4 & exit 0"#, "sh"])
+                        .arg(file),
+                    &cancel,
+                    None,
+                    u64::MAX,
+                )
+            })
+        };
+        assert!(within(Duration::from_secs(3), || read_pid(&file).is_some_and(gone)));
+        let start = Instant::now();
+        cancel.cancel();
+        let result = worker.join().unwrap();
+        assert!(matches!(result, Err(RunError::Canceled)), "{result:?}");
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(cancel.lock().children.is_empty());
     }
 
     #[test]

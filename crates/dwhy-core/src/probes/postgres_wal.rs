@@ -239,6 +239,10 @@ pub fn applies_to(f: &Finding) -> bool {
     f.detector == "docker-volume"
         && f.path.starts_with("docker://volume/")
         && f.action.kind == ActionKind::Advice
+        // An unused volume with no reliable creation time also has advice.
+        && f.guards
+            .iter()
+            .any(|g| g.name == "container-mount" && g.status != GuardStatus::Pass)
         && !f
             .guards
             .iter()
@@ -434,9 +438,8 @@ struct VolumeInspect {
     created_at: String,
 }
 
-/// Whether `volume` is still the one `listed` recorded. Nothing to compare
-/// (no snapshot, or no creation time on either side) counts as the same;
-/// a volume the daemon no longer gives, or cannot, does not.
+/// Check identity when the listing recorded a creation time. In that case
+/// a missing time on recheck cannot confirm the match.
 fn same_volume(
     volume: &str,
     listed: Option<&crate::docker::Snapshot>,
@@ -453,7 +456,7 @@ fn same_volume(
         .get(&format!("/volumes/{}", path_segment(volume)))
         .ok()
         .and_then(|body| serde_json::from_slice::<VolumeInspect>(&body).ok())
-        .is_some_and(|now| now.created_at.is_empty() || now.created_at == created)
+        .is_some_and(|now| now.created_at == created)
 }
 
 /// `s` percent-encoded for one URL path segment.
@@ -794,8 +797,7 @@ pub fn parse_psql(out: &str) -> Result<PsqlRow, String> {
             return Ok(None);
         }
         // sum() of bigint is numeric; it prints without a fraction.
-        let int = s.split('.').next().unwrap_or(s);
-        int.parse()
+        s.parse()
             .map(Some)
             .map_err(|_| format!("unexpected psql output: {s:?} is not a number"))
     };
@@ -1873,7 +1875,7 @@ pub fn diagnosis(ev: &PostgresWal) -> String {
                 ev.archive_mode.as_deref().unwrap_or("off")
             )
         }
-        (EvidenceSource::Psql, Some(n)) if n > 0 => {
+        (EvidenceSource::Psql, Some(n)) if n > 0 && !(wal_heavy(ev) && ready_backlog(ev)) => {
             let success = success.unwrap_or("unknown");
             match failure {
                 Some(failure) => format!(
@@ -1890,10 +1892,19 @@ pub fn diagnosis(ev: &PostgresWal) -> String {
                 |t| format!("nothing archived since {t}"),
             );
             match ev.ready_wal_files {
-                Some(r) if r > 0 => format!(
-                    "{r} WAL files wait to be archived and {since}; pg_stat_archiver does not count \
-                     archiver crashes (exit codes above 125, signals)"
-                ),
+                Some(r) if r > 0 => {
+                    let mut detail = format!(
+                        "{r} WAL files wait to be archived and {since}; pg_stat_archiver does not count \
+                         archiver crashes (exit codes above 125, signals)"
+                    );
+                    if let Some(n) = ev.failed_count.filter(|&n| n > 0) {
+                        detail.push_str(&format!(
+                            ". The archiver recorded {n} failures in total (last failure {})",
+                            failure.unwrap_or("unknown"),
+                        ));
+                    }
+                    detail
+                }
                 Some(_) => "the archiver reports no failure and no WAL files wait to be archived, \
                      so something else holds WAL (replication slots, max_wal_size)"
                     .into(),

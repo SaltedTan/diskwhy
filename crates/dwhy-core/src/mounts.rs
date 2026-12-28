@@ -1,7 +1,13 @@
 //! Mount table (`/proc/self/mountinfo`) and `statvfs` figures.
 
+use std::ffi::OsString;
 use std::io;
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
+
+use rustix::fd::OwnedFd;
+use rustix::fs::{Mode, OFlags, ResolveFlags};
+use rustix::io::Errno;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mount {
@@ -70,13 +76,20 @@ pub struct MountTable {
 
 impl MountTable {
     pub fn read() -> io::Result<Self> {
-        let s = std::fs::read_to_string("/proc/self/mountinfo")?;
-        Ok(Self::parse(&s))
+        let bytes = std::fs::read("/proc/self/mountinfo")?;
+        Ok(Self::parse_bytes(&bytes))
     }
 
     pub fn parse(s: &str) -> Self {
+        Self::parse_bytes(s.as_bytes())
+    }
+
+    pub(crate) fn parse_bytes(bytes: &[u8]) -> Self {
         MountTable {
-            mounts: s.lines().filter_map(parse_line).collect(),
+            mounts: bytes
+                .split(|&b| b == b'\n')
+                .filter_map(parse_line)
+                .collect(),
         }
     }
 
@@ -116,18 +129,21 @@ impl MountTable {
     }
 }
 
-fn parse_line(line: &str) -> Option<Mount> {
+fn parse_line(line: &[u8]) -> Option<Mount> {
     // 36 35 98:0 /mnt1 /mnt2 rw,noatime master:1 - ext3 /dev/root rw,errors=continue
-    let (pre, post) = line.split_once(" - ")?;
-    let mut pre = pre.split(' ');
-    let id = pre.next()?.parse().ok()?;
-    let parent = pre.next()?.parse().ok()?;
-    let (major, minor) = pre.next()?.split_once(':')?;
-    let root = unescape(pre.next()?);
-    let mount_point = unescape(pre.next()?);
-    let mut post = post.split(' ');
-    let fstype = post.next()?.to_string();
-    let source = unescape(post.next().unwrap_or("none"));
+    let mut fields = line.split(|&b| b == b' ');
+    let id = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
+    let parent = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
+    let (major, minor) = std::str::from_utf8(fields.next()?).ok()?.split_once(':')?;
+    // Kernel paths can contain arbitrary bytes. Only display fields can
+    // tolerate a lossy conversion.
+    let root = unescape(fields.next()?);
+    let mount_point = unescape(fields.next()?);
+    fields.find(|&field| field == b"-")?;
+    let fstype = String::from_utf8_lossy(fields.next()?).into_owned();
+    let source = unescape(fields.next().unwrap_or(b"none"))
+        .to_string_lossy()
+        .into_owned();
     Some(Mount {
         id,
         parent,
@@ -141,14 +157,14 @@ fn parse_line(line: &str) -> Option<Mount> {
 }
 
 /// mountinfo escapes space, tab, newline and backslash as `\ooo`.
-fn unescape(s: &str) -> String {
-    let b = s.as_bytes();
+fn unescape(b: &[u8]) -> OsString {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'\\'
             && i + 3 < b.len()
-            && b[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c))
+            && (b'0'..=b'3').contains(&b[i + 1])
+            && b[i + 2..i + 4].iter().all(|c| (b'0'..=b'7').contains(c))
         {
             let v = (b[i + 1] - b'0') * 64 + (b[i + 2] - b'0') * 8 + (b[i + 3] - b'0');
             out.push(v);
@@ -158,7 +174,7 @@ fn unescape(s: &str) -> String {
             i += 1;
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    OsString::from_vec(out)
 }
 
 /// `df`-style figures for the filesystem containing `path`.
@@ -183,6 +199,37 @@ pub fn statvfs(path: &Path) -> io::Result<FsStats> {
     })
 }
 
+/// A queued walk may reopen a path after any of its components changed.
+/// Reject symlinks throughout, including on older kernels without openat2.
+/// O_PATH without O_DIRECTORY may return a handle to a final symlink itself.
+pub(crate) fn open_nofollow(path: &Path, access: OFlags) -> Result<OwnedFd, Errno> {
+    let flags = access | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    match rustix::fs::openat2(
+        rustix::fs::CWD,
+        path,
+        flags,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    ) {
+        Err(Errno::NOSYS | Errno::PERM) => open_by_component(path, flags),
+        result => result,
+    }
+}
+
+fn open_by_component(path: &Path, flags: OFlags) -> Result<OwnedFd, Errno> {
+    let search = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut parts = path.components();
+    let last = parts.next_back().ok_or(Errno::NOENT)?;
+    let Some(first) = parts.next() else {
+        return rustix::fs::open(last.as_os_str(), flags, Mode::empty());
+    };
+    let mut dir = rustix::fs::open(first.as_os_str(), search, Mode::empty())?;
+    for part in parts {
+        dir = rustix::fs::openat(&dir, part.as_os_str(), search, Mode::empty())?;
+    }
+    rustix::fs::openat(dir, last.as_os_str(), flags, Mode::empty())
+}
+
 /// The id (as in `/proc/self/mountinfo`) of the mount through which `path`
 /// is reached, provided `path` is on device `dev`. A btrfs subvolume that
 /// is not mounted on its own has its own `st_dev` but is reached through
@@ -190,13 +237,14 @@ pub fn statvfs(path: &Path) -> io::Result<FsStats> {
 /// filesystem mounted since the mount table was read. (`statfs` `f_fsid`
 /// cannot: btrfs mixes each subvolume's id into it.) `None` if `path` is
 /// gone, is no longer on `dev`, or the kernel cannot report mount ids.
-/// Never follows a symlink or triggers an automount, and opens nothing.
+/// Uses a path-only descriptor without following symlinks or triggering an automount.
 pub fn mount_id(path: &Path, dev: u64) -> Option<u32> {
     use rustix::fs::{AtFlags, StatxFlags};
+    let fd = open_nofollow(path, OFlags::PATH).ok()?;
     let st = rustix::fs::statx(
-        rustix::fs::CWD,
-        path,
-        AtFlags::SYMLINK_NOFOLLOW | AtFlags::NO_AUTOMOUNT,
+        &fd,
+        "",
+        AtFlags::EMPTY_PATH | AtFlags::NO_AUTOMOUNT,
         StatxFlags::MNT_ID,
     )
     .ok()?;
@@ -299,14 +347,8 @@ const BTRFS_IOC_GET_SUBVOL_INFO: rustix::ioctl::Opcode =
 /// btrfs (or the kernel lacks the ioctl). Opens `path` read-only without
 /// following a symlink; the ioctl only reads.
 pub fn btrfs_subvol_info(path: &Path, dev: u64) -> Option<BtrfsSubvolInfo> {
-    use rustix::fs::{Mode, OFlags};
     // Not O_PATH: ioctls fail on such descriptors.
-    let fd = rustix::fs::open(
-        path,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .ok()?;
+    let fd = open_nofollow(path, OFlags::RDONLY | OFlags::DIRECTORY).ok()?;
     // Checked on the open descriptor, so a swap after the caller's stat
     // cannot make this describe another directory, and confirm the
     // descriptor is on btrfs before issuing a btrfs ioctl.
@@ -349,6 +391,25 @@ mod tests {
 ";
 
     #[test]
+    fn raw_mount_paths_remain_distinct_from_replacement_characters() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let table = MountTable::parse_bytes(
+            b"1 0 8:1 / / rw - ext4 /dev/root rw\n\
+              2 1 8:1 /data\xfe /mnt/\xff\\040dir rw - ext4 /dev/\xfd rw\n\
+              3 1 0:4 / /proc rw - proc proc rw\n",
+        );
+        assert_eq!(table.mounts.len(), 3);
+        let mount = table
+            .at(Path::new(std::ffi::OsStr::from_bytes(b"/mnt/\xff dir")))
+            .unwrap();
+        assert_eq!(mount.root.as_os_str().as_bytes(), b"/data\xfe");
+        assert_eq!(mount.source, "/dev/\u{fffd}");
+        assert!(table.at(Path::new("/mnt/\u{fffd} dir")).is_none());
+        assert!(table.at(Path::new("/proc")).unwrap().is_virtual());
+    }
+
+    #[test]
     fn parses_mountinfo() {
         let t = MountTable::parse(SAMPLE);
         assert_eq!(t.mounts.len(), 6);
@@ -382,6 +443,18 @@ mod tests {
         assert_eq!(whole, [true, false, false, false]);
         assert_eq!(t.by_id(27).unwrap().mount_point, Path::new("/mnt/y"));
         assert!(t.by_id(99).is_none());
+    }
+
+    #[test]
+    fn component_fallback_never_follows_directory_links() {
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        std::fs::create_dir_all(root.join("real/child")).unwrap();
+        std::os::unix::fs::symlink("real", root.join("alias")).unwrap();
+        assert!(open_by_component(&root.join("real/child"), flags).is_ok());
+        assert!(open_by_component(&root.join("alias/child"), flags).is_err());
+        assert!(open_by_component(&root.join("alias"), flags).is_err());
     }
 
     #[test]

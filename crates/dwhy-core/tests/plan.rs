@@ -560,12 +560,15 @@ fn age(p: &Path, secs: u64) {
 fn fingerprint_tracks_inode_mtime_and_size() {
     let (_t, b) = base();
     let d = dir(&b.join("cache"));
-    age(&d.join("file"), 3600);
-    age(&d, 3600);
+    let epoch_secs = 1_700_000_000;
+    let stamp = UNIX_EPOCH + std::time::Duration::from_secs(epoch_secs);
+    for path in [d.join("file"), d.clone()] {
+        fs::File::open(path).unwrap().set_modified(stamp).unwrap();
+    }
     let f = finding("user-cache", &d, 10 << 20, Tier::Regenerable);
     let fp = fingerprint_of(&b, &f);
     assert!(fp.dev.is_some() && fp.inode.is_some());
-    assert_eq!(fp.newest_mtime, Some(now() - 3600));
+    assert_eq!(fp.newest_mtime, Some(epoch_secs as i64));
     assert_eq!(fp.git, None);
     assert_eq!(fp.docker_id, None);
     assert_eq!(fingerprint_of(&b, &f), fp, "nothing changed");
@@ -1128,10 +1131,20 @@ fn plan_records_the_scan_root_device_of_an_item_on_another_device() {
     )
     .unwrap()
     .tree;
-    let found = vec![
-        finding("user-cache", root, 1000, Tier::Regenerable),
-        finding("user-cache", &mounted, 10, Tier::Regenerable),
-    ];
+    // A user-path removal must be blocked on a mount. Use a synthetic
+    // system-manager action to exercise plan accounting across devices.
+    let found = [(root, 1000), (mounted.as_path(), 10)]
+        .into_iter()
+        .map(|(path, bytes)| {
+            let mut f = finding("apt-cache", path, bytes, Tier::Regenerable);
+            f.action = Action {
+                kind: ActionKind::Command,
+                text: "fixture".into(),
+                argv: Some(vec!["true".into()]),
+            };
+            f
+        })
+        .collect();
     let mut p = build_from(&tree, root, found, &Selection::default());
     assert_eq!(p.items.len(), 2, "{:?}", p.blocked);
     assert_eq!(p.bytes, 1000, "the mount was walked from /dev");

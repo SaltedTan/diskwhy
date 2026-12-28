@@ -105,9 +105,7 @@ fn is_file(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file())
 }
 
-/// True if the TOML or INI file at `path` has one of `tables` as a header
-/// (`[tool.poetry]` is `["tool", "poetry"]`).
-fn has_table(path: &Path, tables: &[&[&str]]) -> bool {
+fn has_setup_metadata(path: &Path) -> bool {
     let Some(head) = read_head(path, 256 << 10) else {
         return false;
     };
@@ -118,8 +116,7 @@ fn has_table(path: &Path, tables: &[&[&str]]) -> bool {
         let Some((key, _)) = rest.split_once(']') else {
             return false;
         };
-        let key: Vec<&str> = key.split('.').map(str::trim).collect();
-        tables.contains(&key.as_slice())
+        matches!(key.trim(), "metadata" | "options")
     })
 }
 
@@ -154,8 +151,19 @@ impl Project {
             })
             .collect();
         other_requirements.sort();
-        let pyproject = dir.join("pyproject.toml");
-        let project_table = has_table(&pyproject, &[&["project"]]);
+        // A truncated TOML prefix can parse even though the whole file does not.
+        const LIMIT: usize = 256 << 10;
+        let pyproject = read_head(&dir.join("pyproject.toml"), LIMIT + 1)
+            .filter(|b| b.len() <= LIMIT)
+            .and_then(|b| toml::from_str::<toml::Table>(std::str::from_utf8(&b).ok()?).ok());
+        let project_table = pyproject
+            .as_ref()
+            .is_some_and(|p| p.get("project").is_some_and(toml::Value::is_table));
+        let poetry = pyproject
+            .as_ref()
+            .and_then(|p| p.get("tool"))
+            .and_then(|t| t.get("poetry"))
+            .is_some_and(toml::Value::is_table);
         Project {
             locks: LOCKS
                 .iter()
@@ -164,11 +172,10 @@ impl Project {
                 .collect(),
             requirements: is_file(&dir.join("requirements.txt")),
             other_requirements,
-            pyproject: project_table || has_table(&pyproject, &[&["tool", "poetry"]]),
+            pyproject: project_table || poetry,
             project_table,
             setup: is_file(&dir.join("setup.py"))
-                || (is_file(&pyproject)
-                    && has_table(&dir.join("setup.cfg"), &[&["metadata"], &["options"]])),
+                || (pyproject.is_some() && has_setup_metadata(&dir.join("setup.cfg"))),
         }
     }
 

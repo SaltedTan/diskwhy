@@ -193,7 +193,7 @@ impl StaleTree {
 /// entries are under `home` (`None` without one).
 fn configured_pattern(p: &str, home: Option<&Path>) -> Option<PathBuf> {
     if let Some(rest) = p.strip_prefix("~/") {
-        Some(home?.join(rest))
+        Some(home?.join(rest.trim_start_matches('/')))
     } else if p.starts_with('/') {
         Some(PathBuf::from(p))
     } else {

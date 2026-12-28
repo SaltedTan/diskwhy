@@ -593,7 +593,7 @@ pub fn build_scan_report(
             let rerun = (large && !env.root).then(|| {
                 format!(
                     "sudo {} scan {}",
-                    env.exe,
+                    shell_quote(&env.exe),
                     shell_quote(&lossy(&m.mount_point))
                 )
             });

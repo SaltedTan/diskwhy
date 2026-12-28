@@ -103,6 +103,7 @@ jobs:
           DOCKER_HOST=unix:///nonexistent $run "$mcp_bin" --version
           DOCKER_HOST=unix:///nonexistent $run "$mcp_bin" --help > /dev/null
       - name: Package tarball
+        shell: bash
         env:
           TARGET: ${{ matrix.target }}
         run: |
@@ -115,19 +116,20 @@ jobs:
             version="v${pkg_version}-dryrun"
           fi
           staging="staging/dwhy-${version}-${TARGET}"
-          mkdir -p "$staging/skills/diskwhy" dist
+          mkdir -p "$staging/skills/diskwhy" "$staging/docs" dist
           install -m 0755 "$bin" "$staging/dwhy"
           install -m 0755 "$mcp_bin" "$staging/dwhy-mcp"
           cp skills/diskwhy/SKILL.md "$staging/skills/diskwhy/"
           cp README.md "$staging/"
-          shopt -s nullglob
-          for f in LICENSE*; do
-            cp "$f" "$staging/"
-          done
+          cp LICENSE-MIT LICENSE-APACHE "$staging/"
+          cp docs/*.md "$staging/docs/"
           source_date_epoch=$(git log -1 --format=%ct)
           tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@${source_date_epoch}" \
             -C staging -cf - "dwhy-${version}-${TARGET}" | gzip -n > "dist/dwhy-${version}-${TARGET}.tar.gz"
-          echo "PACKAGE=dist/dwhy-${version}-${TARGET}.tar.gz" >> "$GITHUB_ENV"
+          root=$(basename "$staging")
+          tar -tzf "dist/$root.tar.gz" "$root"/{dwhy,dwhy-mcp,README.md,LICENSE-MIT,LICENSE-APACHE,skills/diskwhy/SKILL.md} \
+            "$root"/docs/{DESIGN,COMMERCIAL,ACCEPTANCE-M1,ACCEPTANCE-M3,ACCEPTANCE-M4}.md
+          echo "PACKAGE=dist/$root.tar.gz" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.target }}
