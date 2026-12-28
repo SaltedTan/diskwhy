@@ -205,8 +205,6 @@ crates/
 
 **MCP server.** Tools return the `diskwhy/v1` report as JSON text, or an `ErrorReport` with `isError` (`usage` for bad arguments, unknown ones included; `error`; `refused`). If a requested snapshot save fails, `isError` is set and the valid `scan` or `diff` report precedes the `ErrorReport`. Cancellation stops queued applies and prevents new removals or snapshot saves once observed. A dispatched action finishes under the apply lock and is audited. `scan` defaults to the summary report. The person launching the server sets `apply`'s ceiling (`--max-tier regenerable|rebuildable`) or removes it (`--read-only`); `apply` takes a plan and `dry_run` only, applies with no `--confirm` ids and no terminal (so `review` items are always refused), and the policy config lowers the ceiling as for `dwhy apply`. Audit records say `yes: true`, `tty: false`. The policy config is loaded on every call and fails closed. Blocking work runs on tokio's blocking pool; stdout carries only the protocol.
 
-Crates likely needed: `clap`, `ratatui`, `crossterm`, `serde`/`serde_json`, `rayon` (or `jwalk`), `procfs`, `flate2` (gzip, pure Rust), `directories`, `time`, `insta` (snapshot tests).
-
 ## MVP milestones
 
 | # | Deliverable | Done when |

@@ -26,17 +26,8 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all --check
-      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
-      # Runs as the unprivileged `runner` user, so the unreadable-directory tests are exercised.
-      - run: cargo test --locked --all-features
-      - name: Check crate packaging metadata
-        run: |
-          # Inline patch lets cargo package resolve unpublished workspace crates
-          # without adding [patch.crates-io] to .cargo/config.toml.
-          cargo package --workspace --no-verify --locked \
-            --config 'patch.crates-io.dwhy-core.path="crates/dwhy-core"' \
-            --config 'patch.crates-io.dwhy-tui.path="crates/dwhy-tui"'
+      - name: Check formatting, lints, tests and crate packaging
+        run: bash .github/scripts/check.sh
 
   musl:
     name: static build (${{ matrix.target }})
@@ -72,28 +63,7 @@ jobs:
           TARGET: ${{ matrix.target }}
           FILE_ARCH: ${{ matrix.file_arch }}
           QEMU: ${{ matrix.qemu }}
-        run: |
-          bin="target/$TARGET/release/dwhy"
-          mcp_bin="target/$TARGET/release/dwhy-mcp"
-          for b in "$bin" "$mcp_bin"; do
-            file "$b"
-            file "$b" | grep -F "$FILE_ARCH"
-            # aarch64-musl links non-PIE, so `file` says "statically linked";
-            # x86_64-musl says "static-pie linked".
-            file "$b" | grep -Eq 'static(-pie)? linked|statically linked'
-          done
-          if [ "$QEMU" = "true" ]; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends qemu-user
-            run=qemu-aarch64
-          else
-            run=
-          fi
-          DOCKER_HOST=unix:///nonexistent $run "$bin" --version
-          DOCKER_HOST=unix:///nonexistent $run "$bin" doctor
-          DOCKER_HOST=unix:///nonexistent $run "$bin" scan . --json -q --detectors cargo-target > /dev/null
-          DOCKER_HOST=unix:///nonexistent $run "$mcp_bin" --version
-          DOCKER_HOST=unix:///nonexistent $run "$mcp_bin" --help > /dev/null
+        run: bash .github/scripts/check-musl.sh
       - uses: actions/upload-artifact@v7
         with:
           name: dwhy-${{ matrix.target }}
