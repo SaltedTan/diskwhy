@@ -246,6 +246,9 @@ fn guide_is_a_short_version_matched_quickstart() {
     for needle in [
         "diskwhy/v1",
         "--summary",
+        "findings_summary.reclaimable_bytes",
+        "dwhy explain PATH --json",
+        "requires a saved snapshot",
         "dwhy tui --plan",
         "guards: []",
         "--max-tier regenerable",
@@ -288,6 +291,10 @@ fn help_states_the_workflow_tiers_and_exit_codes() {
     let scan = help_of(&["scan", "--help"]);
     assert!(scan.contains("findings"), "{scan}");
     assert!(scan.contains("detector guards only"), "{scan}");
+    assert!(
+        scan.contains("at least 1 MiB") && scan.contains("at most 100 MiB"),
+        "{scan}"
+    );
     assert!(scan.contains("Exit codes: 0 ok, 1 error."), "{scan}");
 
     let plan = help_of(&["plan", "--help"]);
@@ -455,6 +462,8 @@ fn tui_plan_conflicts_and_bad_files() {
 fn tui_and_cli_plans_round_trip() {
     use dwhy_core::guard::Processes;
     use dwhy_core::plan;
+    use dwhy_core::policy::{PolicyConfig, SYSTEM_POLICY_PATH};
+    use dwhy_core::report::Tier;
     use dwhy_tui::job::{self, PlanJob};
 
     let (_t, root) = cargo_fixture();
@@ -466,10 +475,12 @@ fn tui_and_cli_plans_round_trip() {
     .unwrap();
     fs::write(format!("{root}/lib/target/CACHEDIR.TAG"), CARGO_TAG).unwrap();
     fs::write(format!("{root}/lib/target/debug/lib"), vec![2u8; 1 << 20]).unwrap();
+    let policy = PolicyConfig::load_from(Some(Path::new(SYSTEM_POLICY_PATH)), None).unwrap();
     let opts = dwhy_tui::Options {
         paths: vec![root.clone().into()],
         detectors: Some(vec!["cargo-target".into()]),
         threads: 2,
+        policy: policy.clone(),
         ..Default::default()
     };
     let scanned = job::scan(&opts, &dwhy_core::scan::Progress::default(), &mut |_| {}).unwrap();
@@ -488,6 +499,14 @@ fn tui_and_cli_plans_round_trip() {
     .build(Processes::read, dwhy_core::system::hostname())
     .unwrap();
     let dir = tempfile::tempdir().unwrap();
+    // As in the TUI fixture, use the machine ceiling and no user policy.
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_dwhy"))
+            .env("XDG_CONFIG_HOME", dir.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
     let tui_file = dir.path().join("tui.json");
     job::write_plan(&tui_file, &built.plan).unwrap();
     let tui_text = fs::read_to_string(&tui_file).unwrap();
@@ -503,7 +522,7 @@ fn tui_and_cli_plans_round_trip() {
     plan::usable(&tui_plan, &env.host, env.uid, now).unwrap();
 
     let cli_file = dir.path().join("cli.json");
-    let out = dwhy(&[
+    let out = run(&[
         "plan",
         &root,
         "-q",
@@ -555,7 +574,7 @@ fn tui_and_cli_plans_round_trip() {
     assert_eq!(fp(&tui_plan), fp(&cli_plan));
 
     // `dwhy apply --dry-run` accepts the TUI's file.
-    let out = dwhy(&[
+    let out = run(&[
         "apply",
         tui_file.to_str().unwrap(),
         "--dry-run",
@@ -563,12 +582,12 @@ fn tui_and_cli_plans_round_trip() {
         "--max-tier",
         "rebuildable",
     ]);
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    if policy.max_tier == Some(Tier::Regenerable) {
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains(SYSTEM_POLICY_PATH));
+    } else {
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+    }
     assert!(
         fs::metadata(format!("{root}/app/target")).is_ok(),
         "dry run removes nothing"
@@ -1037,6 +1056,80 @@ fn plan_json_on_fixture() {
     let mut v = written;
     normalize(&mut v, &root);
     insta::assert_json_snapshot!(v);
+}
+
+#[test]
+fn plan_output_overwrites_regular_files_without_following_symlinks() {
+    let (_t, root) = cargo_fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("plan.json");
+    let link = dir.path().join("link.json");
+    fs::write(&file, "keep this").unwrap();
+    symlink(&file, &link).unwrap();
+    let write = |path: &Path| {
+        dwhy(&[
+            "plan",
+            &root,
+            "--detectors",
+            "cargo-target",
+            "--tier",
+            "rebuildable",
+            "--json",
+            "-o",
+            path.to_str().unwrap(),
+        ])
+    };
+    for path in [&link, &dir.path().join("missing/plan.json")] {
+        let out = write(path);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let err = error_report(&out, "error");
+        assert!(
+            err["message"].as_str().unwrap().contains("cannot write"),
+            "{err}"
+        );
+    }
+    assert!(link.is_symlink());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "keep this");
+    fs::write(&file, vec![0u8; 64 << 10]).unwrap();
+    let out = write(&file);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(fs::read(&file).unwrap(), out.stdout);
+    assert_eq!(json_of(&out)["schema"], "diskwhy/v1");
+}
+
+#[test]
+fn plan_apply_hint_treats_a_leading_dash_as_part_of_the_filename() {
+    let (_t, root) = cargo_fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_dwhy"))
+            .current_dir(dir.path())
+            .env("XDG_CONFIG_HOME", dir.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let out = run(&[
+        "plan",
+        &root,
+        "--tier",
+        "rebuildable",
+        "--detectors",
+        "cargo-target",
+        "--output=--help",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    let hint = text
+        .lines()
+        .last()
+        .unwrap()
+        .split_once("dwhy apply ")
+        .unwrap()
+        .1;
+    assert_eq!(hint, "./--help");
+    let out = run(&["apply", hint, "--dry-run", "--json"]);
+    assert_eq!(json_of(&out)["items"].as_array().unwrap().len(), 1);
 }
 
 #[test]
@@ -1635,6 +1728,25 @@ fn an_item_that_changed_since_the_plan_is_skipped() {
         "{r}"
     );
     assert!(Path::new(&root).join("app/target/debug/app").exists());
+}
+
+#[test]
+fn watch_deadline_overflow_returns_a_json_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dwhy(&[
+        "watch",
+        dir.path().to_str().unwrap(),
+        "--no-docker",
+        "--for",
+        "9223372036854775807s",
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let report = error_report(&out, "error");
+    assert!(
+        report["message"].as_str().unwrap().contains("duration"),
+        "{report}"
+    );
 }
 
 #[test]
@@ -2819,7 +2931,7 @@ fn scan_json_blocks_a_finding_whose_path_is_not_utf8() {
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let rendered = String::from_utf8(out.stdout).unwrap();
     assert!(rendered.contains("; 1 blocked, not counted"), "{rendered}");
-    assert!(!rendered.contains("in use, not counted"), "{rendered}");
+    assert!(!rendered.contains("advice only, not counted"), "{rendered}");
 
     // `plan --select` refuses it: it has advice only, nothing to apply.
     let id = dwhy_core::detect::finding_id("cargo-target", &lossy);
@@ -3609,6 +3721,8 @@ fn escaped_text(out: &Output, shown: &str) -> String {
 
 #[test]
 fn text_reports_escape_control_characters_in_paths() {
+    use std::os::unix::fs::PermissionsExt;
+
     let t = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(t.path())
         .unwrap()
@@ -3629,8 +3743,22 @@ fn text_reports_escape_control_characters_in_paths() {
     fs::write(format!("{target}/debug/app"), vec![1u8; 3 << 20]).unwrap();
     let state = tempfile::tempdir().unwrap();
     let st = state.path();
-    let det = ["-q", "--detectors", "cargo-target"];
-    let run = |args: &[&str]| dwhy_offline(st, &[args, &det[..]].concat());
+    // With no Cargo on PATH the detector can offer a path removal instead.
+    let bin = st.join("bin");
+    fs::create_dir(&bin).unwrap();
+    fs::write(bin.join("cargo"), "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(bin.join("cargo"), fs::Permissions::from_mode(0o700)).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_dwhy"))
+            .env("XDG_STATE_HOME", st)
+            .env("XDG_CONFIG_HOME", st)
+            .env("DOCKER_HOST", "unix:///nonexistent")
+            .env("PATH", &bin)
+            .args(args)
+            .args(["-q", "--detectors", "cargo-target"])
+            .output()
+            .unwrap()
+    };
 
     // scan: the finding, its command and the directory tree.
     let text = escaped_text(&run(&["scan", &root, "--snapshot"]), &target_shown);
@@ -3756,6 +3884,31 @@ fn scan_json_without_summary_has_no_summary_fields() {
     let v = json_of(&out);
     assert_eq!(v.get("findings_summary"), None, "{v}");
     assert_eq!(v["scan"].get("dirs_omitted"), None, "{v}");
+}
+
+#[test]
+fn scan_text_does_not_mislabel_missing_directory_rows_as_below_threshold() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("file");
+    fs::write(&file, "data").unwrap();
+    let dirs: Vec<_> = (0..26)
+        .map(|n| {
+            let root = dir.path().join(format!("dir{n}"));
+            fs::create_dir(&root).unwrap();
+            root
+        })
+        .collect();
+    let out = Command::new(env!("CARGO_BIN_EXE_dwhy"))
+        .args(["scan", "--no-detectors", "--summary", "--min-size", "0"])
+        .args(&dirs)
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(text.matches("(not listed)").count(), 2, "{text}");
+    assert!(text.contains("/file (not listed)"), "{text}");
+    assert!(!text.contains("below threshold"), "{text}");
 }
 
 #[test]

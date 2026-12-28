@@ -638,17 +638,26 @@ pub fn render_plan(
         )?;
     }
     match written {
-        Some(path) if !p.items.is_empty() => {
+        Some(path) => {
             let path = path.to_string_lossy();
-            let apply = format!("dwhy apply {}", dwhy_core::detect::shell_quote(&path));
-            writeln!(
-                w,
-                "wrote {}; apply it within an hour: {}",
-                escape_controls(&path),
-                command(&apply)
-            )?
+            write!(w, "wrote {}", escape_controls(&path))?;
+            if !p.items.is_empty() {
+                if dwhy_core::detect::is_lossy(&path) || path.contains(char::is_control) {
+                    write!(
+                        w,
+                        " (apply command omitted because the filename cannot be shown safely)"
+                    )?;
+                } else {
+                    let prefix = if path.starts_with('-') { "./" } else { "" };
+                    write!(
+                        w,
+                        "; apply it within an hour: dwhy apply {prefix}{}",
+                        dwhy_core::detect::shell_quote(&path)
+                    )?;
+                }
+            }
+            writeln!(w)?;
         }
-        Some(path) => writeln!(w, "wrote {}", escape_controls(&path.to_string_lossy()))?,
         None => writeln!(w, "no plan file written (-o FILE writes one)")?,
     }
     Ok(())
@@ -713,7 +722,7 @@ fn reclaimable(findings: &[&Finding]) -> (String, String) {
 fn reclaimable_note(advice: u64, blocked: u64) -> String {
     let mut note = String::new();
     if advice > 0 {
-        note.push_str(&format!("; {advice} in use, not counted"));
+        note.push_str(&format!("; {advice} advice only, not counted"));
     }
     if blocked > 0 {
         note.push_str(&format!("; {blocked} blocked, not counted"));
@@ -996,7 +1005,7 @@ fn render_tree(
                 writeln!(w, "{:>8}  {}", human(d.allocated), escape_controls(&d.path))?;
                 walk(w, &children, d, "", 1, max_depth, top)?;
             }
-            None => writeln!(w, "{:>8}  {} (below threshold)", "", escape_controls(root))?,
+            None => writeln!(w, "{:>8}  {} (not listed)", "", escape_controls(root))?,
         }
     }
     Ok(())
@@ -1212,8 +1221,8 @@ pub fn render_doctor(w: &mut impl Write, d: &DoctorReport) -> io::Result<()> {
     Ok(())
 }
 
-/// A command for the terminal (an action, a recovery, a rerun, `dwhy
-/// apply …`). Without control characters it is shown verbatim, so it stays
+/// A command for the terminal (an action, a recovery or a rerun).
+/// Without control characters it is shown verbatim, so it stays
 /// exactly what to run, `'\''` from `shell_quote` included. With them it is
 /// escaped like a path, every backslash doubled so `\n` cannot pass for a
 /// newline.
@@ -1533,8 +1542,17 @@ mod tests {
     }
 
     #[test]
-    fn in_use_findings_are_not_counted_as_reclaimable() {
-        let r = report(vec![
+    fn advice_is_excluded_from_reclaimable_even_for_a_stopped_container() {
+        let mut log = finding(
+            "docker-logs",
+            "/var/lib/docker/containers/worker/worker-json.log",
+            100 << 20,
+            Tier::Review,
+            ActionKind::Advice,
+        );
+        log.reason = "worker (exited) has an unbounded json-file log".into();
+        let mut r = report(vec![
+            log,
             finding(
                 "docker-volume",
                 "docker://volume/pg",
@@ -1557,19 +1575,25 @@ mod tests {
                 ActionKind::RemovePath,
             ),
         ]);
-        let mut out = Vec::new();
-        render_findings(&mut out, &r, 10, false).unwrap();
-        let text = String::from_utf8(out).unwrap();
-        let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(
-            lines[1],
-            "findings: 3 (500.0M reclaimable; 1 in use, not counted) from 1 of 1 detectors"
-        );
-        assert!(lines.contains(&"  rebuildable (200.0M)"), "{text}");
-        assert!(
-            lines.contains(&"  review (300.0M; 1 in use, not counted)"),
-            "{text}"
-        );
+        for summary in [false, true] {
+            if summary {
+                r.summarize(None, SummaryLimits::default());
+            }
+            let mut out = Vec::new();
+            render_findings(&mut out, &r, 10, false).unwrap();
+            let text = String::from_utf8(out).unwrap();
+            let lines: Vec<&str> = text.lines().collect();
+            assert_eq!(
+                lines[1],
+                "findings: 4 (500.0M reclaimable; 2 advice only, not counted) from 1 of 1 detectors"
+            );
+            assert!(lines.contains(&"  rebuildable (200.0M)"), "{text}");
+            assert!(
+                lines.contains(&"  review (300.0M; 2 advice only, not counted)"),
+                "{text}"
+            );
+            assert!(text.contains("worker (exited)"), "{text}");
+        }
     }
 
     #[test]
@@ -1896,16 +1920,31 @@ mod tests {
         let written = format!("/tmp/{EVIL}.json");
         let text = render_plan_text(&p, Some(Path::new(&written)));
         assert_escaped(&text);
+        assert!(!text.contains("dwhy apply "), "{text}");
         for shown in [
             format!("cargo-target  /p/{EVIL_SHOWN}/target"),
             format!("f_{EVIL_SHOWN} → cargo clean --target-dir '/p/{EVIL_SHOWN}/target'"),
             format!("warning, guard-{EVIL_SHOWN}: held by {EVIL_SHOWN}"),
             format!("blocked by guard-{EVIL_SHOWN}: held by {EVIL_SHOWN}"),
-            format!(
-                "wrote /tmp/{EVIL_SHOWN}.json; apply it within an hour: dwhy apply '/tmp/{EVIL_SHOWN}.json'"
-            ),
+            format!("wrote /tmp/{EVIL_SHOWN}.json (apply command omitted"),
         ] {
             assert!(text.contains(&shown), "{shown:?} not in\n{text}");
+        }
+    }
+
+    #[test]
+    fn plan_hides_apply_hint_for_lossy_and_ambiguous_filenames() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let p = plan_with(vec![evil_finding("cargo-target")], vec![]);
+        for name in [
+            OsStr::from_bytes(b"p\xff.json"),
+            OsStr::new("p\u{fffd}.json"),
+        ] {
+            let text = render_plan_text(&p, Some(Path::new(name)));
+            assert!(text.contains("apply command omitted"), "{text}");
+            assert!(!text.contains("dwhy apply "), "{text}");
         }
     }
 

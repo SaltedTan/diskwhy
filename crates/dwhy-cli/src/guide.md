@@ -1,16 +1,20 @@
 # dwhy {version}: quickstart for agents
 
 diskwhy answers "why is my disk filling up, and what is safe to remove?". This guide
-matches the installed binary. `--json` output follows the `diskwhy/v1` contract: sizes
-are bytes, and "allocated" (`st_blocks * 512`) is what removal frees. `dwhy COMMAND
---help` lists every flag.
+matches the installed binary. `--json` output follows the `diskwhy/v1` contract. Sizes
+are bytes. "Allocated" (`st_blocks * 512`) counts disk blocks attributed to a path.
+Hard links elsewhere can keep those blocks in use after removal. For a cleanup
+estimate, see `findings_summary.reclaimable_bytes` or the dry run's `would_free`.
+`dwhy COMMAND --help` lists every flag.
 
 ## Safe cleanup workflow
 
 1. `dwhy scan PATH --json --summary`: the largest directories, the top findings and
    `findings_summary` totals over every finding. Narrow it with `--tier TIER,…`,
    `--max-findings N` or `--depth N`. Prefer a project or home subtree to `/`.
-2. `dwhy explain ID|PATH --json`: evidence, full guards, growth, action, recovery cost.
+2. Run `dwhy explain PATH --json` on a finding's path to check its evidence, guards,
+   growth, action and recovery cost. `dwhy explain ID --json` requires a saved snapshot
+   that lists the ID.
 3. `dwhy plan PATH -o plan.json`: selects by `--tier` (default `regenerable`) or
    `--select ID|PATH,…`, runs the guards, records fingerprints. Removes nothing.
    `--free SIZE` plans the cheapest findings first until SIZE; `goal` says if it fell short.

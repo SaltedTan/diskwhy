@@ -8,6 +8,7 @@ mod human;
 
 use std::ffi::OsString;
 use std::io::{IsTerminal, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -132,7 +133,7 @@ struct ScanArgs {
     /// Descend into other filesystems mounted below the roots (never into proc, sysfs, ...).
     #[arg(long, conflicts_with = "one_file_system")]
     cross_filesystems: bool,
-    /// Smallest directory to report [default: 1% of the scanned total, at most 100M].
+    /// Smallest directory to report [default: 1% of the scanned total, at least 1 MiB and at most 100 MiB].
     #[arg(long, value_name = "SIZE", value_parser = units::parse_size)]
     min_size: Option<u64>,
     /// Text output: how many levels of the directory tree to show; with --summary, also the
@@ -346,7 +347,8 @@ struct PlanArgs {
     /// Select cheapest tiers first (largest within each tier) until at least SIZE bytes are planned.
     #[arg(long, value_name = "SIZE", value_parser = parse_free_target, conflicts_with = "select")]
     free: Option<u64>,
-    /// Write the plan (diskwhy/v1 JSON) to this file.
+    /// Write the plan (diskwhy/v1 JSON) to this file. Overwrites regular files and refuses a
+    /// symlink at the destination.
     #[arg(short, long, value_name = "FILE")]
     output: Option<PathBuf>,
     /// Print the plan as diskwhy/v1 JSON instead of a summary.
@@ -782,7 +784,14 @@ fn run_plan(args: PlanArgs) -> Result<u8> {
     } = ops::plan(&req, &term)?;
     if let Some(path) = &args.output {
         let text = plan::to_json(&plan)?;
-        std::fs::write(path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(path)
+            .and_then(|mut file| file.write_all(text.as_bytes()))
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     }
     if args.json {
         print_json(&plan)?;
