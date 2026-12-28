@@ -31,10 +31,10 @@ pub const RECENT_HOURS: i64 = 24;
 enum Locate {
     /// `$VAR` if set, else `<XDG_CACHE_HOME>/<rel>`.
     XdgCache(&'static [&'static str], &'static str),
-    /// `$VAR` if set, else `<XDG_DATA_HOME>/<rel>`.
-    XdgData(&'static [&'static str], &'static str),
-    /// `$VAR` if set, else `~/<rel>`.
-    Home(&'static [&'static str], &'static str),
+    /// `<XDG_DATA_HOME>/<rel>`.
+    XdgData(&'static str),
+    /// `~/<rel>`.
+    Home(&'static str),
     /// npm's cache (`$npm_config_cache`, else `~/.npm`) joined with `<rel>`.
     Npm(&'static str),
     /// `$GOMODCACHE`, else the first `$GOPATH` entry (default `~/go`) + `pkg/mod`.
@@ -105,7 +105,7 @@ const CACHES: &[Cache] = &[
     Cache {
         what: "pnpm content-addressable store (prune removes only packages no project references)",
         tier: Tier::Regenerable,
-        locate: Locate::XdgData(&[], "pnpm/store"),
+        locate: Locate::XdgData("pnpm/store"),
         clean: Clean::Args("pnpm", &["store", "prune", "--store-dir", "{}"]),
         cost: "pnpm downloads pruned packages again when a project needs them",
         how: None,
@@ -121,7 +121,7 @@ const CACHES: &[Cache] = &[
     Cache {
         what: "Yarn (berry) global cache",
         tier: Tier::Regenerable,
-        locate: Locate::Home(&[], ".yarn/berry/cache"),
+        locate: Locate::Home(".yarn/berry/cache"),
         clean: Clean::None,
         cost: "yarn downloads packages again on the next install",
         how: None,
@@ -234,12 +234,11 @@ impl UserCache {
             Locate::XdgCache(vars, rel) => self
                 .first_var(vars)
                 .unwrap_or_else(|| self.xdg_cache(home).join(rel)),
-            Locate::XdgData(vars, rel) => self.first_var(vars).unwrap_or_else(|| {
-                self.var("XDG_DATA_HOME")
-                    .unwrap_or_else(|| home.join(".local/share"))
-                    .join(rel)
-            }),
-            Locate::Home(vars, rel) => self.first_var(vars).unwrap_or_else(|| home.join(rel)),
+            Locate::XdgData(rel) => self
+                .var("XDG_DATA_HOME")
+                .unwrap_or_else(|| home.join(".local/share"))
+                .join(rel),
+            Locate::Home(rel) => home.join(rel),
             Locate::Npm(rel) => self
                 .first_var(&["npm_config_cache", "NPM_CONFIG_CACHE"])
                 .unwrap_or_else(|| home.join(".npm"))
@@ -312,15 +311,7 @@ fn action(cache: &Cache, dir: &Path, ctx: &DetectContext) -> Action {
         }),
     };
     match argv {
-        Some(argv) => Action {
-            kind: ActionKind::Command,
-            text: argv
-                .iter()
-                .map(|a| shell_quote(a))
-                .collect::<Vec<_>>()
-                .join(" "),
-            argv: Some(argv),
-        },
+        Some(argv) => super::command_action(argv),
         None => {
             let why = match &cache.clean {
                 Clean::None => String::new(),

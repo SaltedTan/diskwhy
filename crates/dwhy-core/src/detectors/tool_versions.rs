@@ -901,12 +901,7 @@ impl ToolVersions {
         }
         let path_s = t.path.to_string_lossy().into_owned();
         let mut reason = format!("{} ({}", plan.what, human(t.bytes));
-        if t.shared > 0 {
-            reason.push_str(&format!(
-                "; {} more is hardlinked elsewhere and is not freed",
-                human(t.shared)
-            ));
-        }
+        super::note_hardlinks(&mut reason, t.shared);
         reason.push_str(&format!("): {}", plan.why));
         let finding = Finding {
             snap_type: None,
@@ -1145,9 +1140,6 @@ fn version_group(name: &str) -> Option<(String, Vec<u64>)> {
 /// `20.1.0`, `v20.1.0` → [20, 1, 0].
 fn num_version(s: &str) -> Option<Vec<u64>> {
     let s = s.strip_prefix('v').unwrap_or(s);
-    if s.is_empty() {
-        return None;
-    }
     s.split('.').map(|p| p.parse().ok()).collect()
 }
 

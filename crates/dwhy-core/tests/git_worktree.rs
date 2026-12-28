@@ -1,39 +1,22 @@
 //! `git-worktree` on temp git repositories. Needs `git` on PATH.
 
+pub mod common;
+
+use common::{age_tree, base as tmp, file as write, git::git, scan_tree_4 as scan_tree};
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use dwhy_core::detect::{self, DetectContext, Detector};
 use dwhy_core::detectors::{
     GitWorktree, STALE_DAYS, WorktreeEntry, parse_porcelain, parse_porcelain_z,
 };
-use dwhy_core::mounts::MountTable;
 use dwhy_core::report::{ActionKind, DockerSocket, Finding, GuardStatus, Tier, ToolStatus};
-use dwhy_core::scan::{self, Progress, ScanOptions};
 use dwhy_core::tree::ScanTree;
 
 const MB: usize = 1 << 20;
-
-fn scan_tree(root: &Path) -> ScanTree {
-    let roots = scan::prepare_roots(&[root.to_path_buf()], true).unwrap();
-    let opts = ScanOptions {
-        min_dir_bytes: 0,
-        threads: 4,
-        ..ScanOptions::default()
-    };
-    scan::scan(
-        &roots,
-        &opts,
-        &MountTable::read().unwrap(),
-        &Progress::default(),
-    )
-    .unwrap()
-    .tree
-}
 
 fn ctx(git: Option<&str>) -> DetectContext {
     ctx_with(git, None)
@@ -67,63 +50,6 @@ fn ctx_with(git: Option<&str>, off_path: Option<&str>) -> DetectContext {
     }
 }
 
-/// Runs git in `dir` with no user or system config, ignoring any repository
-/// the caller's environment points at.
-fn git<S: AsRef<OsStr> + std::fmt::Debug>(dir: &Path, args: &[S]) {
-    let st = Command::new("git")
-        .args([
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "init.defaultBranch=main",
-        ])
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_AUTHOR_NAME", "t")
-        .env("GIT_AUTHOR_EMAIL", "t@example.com")
-        .env("GIT_COMMITTER_NAME", "t")
-        .env("GIT_COMMITTER_EMAIL", "t@example.com")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_COMMON_DIR")
-        .env_remove("GIT_OBJECT_DIRECTORY")
-        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
-        .status()
-        .unwrap();
-    assert!(st.success(), "git {args:?}");
-}
-
-fn write(p: &Path, bytes: usize) {
-    fs::create_dir_all(p.parent().unwrap()).unwrap();
-    fs::write(p, vec![7u8; bytes]).unwrap();
-}
-
-/// Sets the mtime of everything under `dir` (and `dir` itself) to `days` ago.
-fn age_tree(dir: &Path, days: u64) {
-    let t = SystemTime::now() - Duration::from_secs(days * 86_400);
-    fn walk(p: &Path, t: SystemTime) {
-        let meta = fs::symlink_metadata(p).unwrap();
-        if meta.is_dir() {
-            for e in fs::read_dir(p).unwrap() {
-                walk(&e.unwrap().path(), t);
-            }
-        }
-        if !meta.file_type().is_symlink() {
-            fs::File::open(p).unwrap().set_modified(t).unwrap();
-        }
-    }
-    walk(dir, t);
-}
-
-fn tmp() -> (tempfile::TempDir, PathBuf) {
-    let t = tempfile::tempdir().unwrap();
-    let root = fs::canonicalize(t.path()).unwrap();
-    (t, root)
-}
-
 /// A repo at `root/repo` with one commit.
 fn repo(root: &Path) -> PathBuf {
     repo_named(root, "repo")
@@ -143,13 +69,7 @@ fn repo_named(root: &Path, name: &str) -> PathBuf {
 /// build output inside.
 fn worktree(repo: &Path, root: &Path, name: &str, mb: usize) -> PathBuf {
     let wt = root.join(name);
-    git(
-        repo,
-        &["worktree", "add", "-q", "-b", name, wt.to_str().unwrap()],
-    );
-    if mb > 0 {
-        write(&wt.join("build/out.bin"), mb * MB);
-    }
+    worktree_at(repo, &wt, name, mb);
     wt
 }
 
@@ -179,7 +99,7 @@ fn stale_prunable_locked_and_fresh_worktrees() {
     let (_t, root) = tmp();
     let r = repo(&root);
     let old = worktree(&r, &root, "wt-old", 2);
-    let fresh = worktree(&r, &root, "wt-fresh", 2);
+    worktree(&r, &root, "wt-fresh", 2);
     let gone = worktree(&r, &root, "wt-gone", 0);
     let locked = worktree(&r, &root, "wt-locked", 2);
     git(
@@ -194,7 +114,6 @@ fn stale_prunable_locked_and_fresh_worktrees() {
     let paths: Vec<&str> = found.iter().map(|f| f.path.as_str()).collect();
     let admin = r.join(".git/worktrees");
     assert_eq!(paths, [s(&admin), s(&locked), s(&old)]);
-    assert!(!paths.contains(&s(&fresh)));
 
     // Stale: review, removed by git without --force.
     let f = &found[2];
@@ -409,6 +328,7 @@ worktree /src/wt-a\nHEAD 2222222222222222222222222222222222222222\ndetached\nloc
 worktree /src/wt-b\nHEAD 3333333333333333333333333333333333333333\nbranch refs/heads/feat/x\n\
 locked moved to USB\nprunable gitdir file points to non-existent location\n";
     let e = parse_porcelain(out);
+    assert_eq!(parse_porcelain(&out.replace('\n', "\r\n")), e);
     assert_eq!(e.len(), 3);
     assert_eq!(e[0].path, PathBuf::from("/src/repo"));
     assert_eq!(e[0].branch.as_deref(), Some("main"));
@@ -639,7 +559,6 @@ fn a_non_utf8_worktree_is_not_confused_with_its_lossy_sibling() {
     let found = candidates(&tree);
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].path(), wt.as_path());
-    assert_ne!(found[0].path(), sibling.as_path());
     assert_eq!(found[0].finding.bytes, want);
 }
 
@@ -722,10 +641,9 @@ fn git_without_worktree_list_z_still_finds_worktrees() {
 
     let tree = scan_tree(&root);
     let want = tree.node(tree.find(&wt).unwrap()).freeable();
-    let mut found = GitWorktree
+    let found = GitWorktree
         .detect_candidates(&tree, &ctx_with(None, Some(old_git)))
         .unwrap();
-    found.sort_by(|a, b| a.path().cmp(b.path()));
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].path(), wt.as_path());
     assert_eq!(found[0].finding.bytes, want);

@@ -158,7 +158,6 @@ pub fn unreadable_hints(
     my_uid: u32,
     docker_hint: bool,
 ) -> Vec<Hint> {
-    // (kind, path) -> (detail, count, examples)
     let mut groups: BTreeMap<(u8, String), (HintKind, String, u64)> = BTreeMap::new();
     let mut other: Vec<&Path> = Vec::new();
     for u in unreadable {

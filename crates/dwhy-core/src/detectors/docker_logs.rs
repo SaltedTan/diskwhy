@@ -28,6 +28,7 @@ use serde::Deserialize;
 use crate::detect::{Candidate, DetectContext, Detector, age, finding_id, rfc3339, shell_quote};
 use crate::docker::{Api, GetError};
 use crate::report::{Action, ActionKind, FileIdentity, Finding, Recovery, Tier};
+use crate::scan::{mtime, nlink};
 use crate::tree::{NodeId, ScanTree};
 use crate::units::human;
 
@@ -156,14 +157,12 @@ struct HostConfig {
 struct LogConfig {
     #[serde(rename = "Type", default)]
     kind: String,
-    #[serde(default)]
     config: Option<HashMap<String, String>>,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct ContainerConfig {
-    #[serde(default)]
     labels: Option<HashMap<String, String>>,
 }
 
@@ -269,9 +268,6 @@ fn big_logs(
             continue;
         };
         let n = tree.node(child);
-        if !n.is_dir {
-            continue;
-        }
         let Some(cdir) = subdir(&dir, l.id.as_bytes(), (n.dev, n.ino)) else {
             continue;
         };
@@ -284,11 +280,9 @@ fn big_logs(
             Ok(st) => st,
             Err(_) => continue,
         };
-        #[allow(clippy::unnecessary_cast)]
-        let links = st.st_nlink as u64;
         if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile
             || st.st_dev != n.dev
-            || links != 1
+            || nlink(&st) != 1
         {
             continue;
         }
@@ -324,12 +318,6 @@ fn subdir(dir: &OwnedFd, name: &[u8], (dev, ino): (u64, u64)) -> Option<OwnedFd>
     let fd = rustix::fs::openat(dir, OsStr::from_bytes(name), DIR_FLAGS, Mode::empty()).ok()?;
     let st = rustix::fs::fstat(&fd).ok()?;
     ((st.st_dev, st.st_ino) == (dev, ino)).then_some(fd)
-}
-
-/// mtime in seconds; `st_mtime` is narrower than i64 on 32-bit targets.
-#[allow(clippy::unnecessary_cast)]
-fn mtime(st: &Stat) -> i64 {
-    st.st_mtime as i64
 }
 
 /// A `json-file` size option that caps the file: set, and not `-1` or empty.

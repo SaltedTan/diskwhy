@@ -1,43 +1,18 @@
 //! `user-cache` on a temp-dir home.
 
+pub mod common;
+
+use common::{age_tree, file as write, now, scan_tree_4 as scan_tree};
 use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dwhy_core::detect::{DetectContext, Detector};
 use dwhy_core::detectors::UserCache;
-use dwhy_core::mounts::MountTable;
 use dwhy_core::report::{ActionKind, DockerSocket, Finding, GuardStatus, Tier, ToolStatus};
-use dwhy_core::scan::{self, Progress, ScanOptions};
-use dwhy_core::tree::ScanTree;
 
 const MB: usize = 1 << 20;
-
-fn scan_tree(root: &Path) -> ScanTree {
-    let roots = scan::prepare_roots(&[root.to_path_buf()], true).unwrap();
-    let opts = ScanOptions {
-        min_dir_bytes: 0,
-        threads: 4,
-        ..ScanOptions::default()
-    };
-    scan::scan(
-        &roots,
-        &opts,
-        &MountTable::read().unwrap(),
-        &Progress::default(),
-    )
-    .unwrap()
-    .tree
-}
-
-fn now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64
-}
 
 /// `tools`: names installed on PATH.
 fn ctx(home: &Path, tools: &[&str]) -> DetectContext {
@@ -65,28 +40,6 @@ fn ctx(home: &Path, tools: &[&str]) -> DetectContext {
         scratch_paths: Vec::new(),
         scratch_stale_days: dwhy_core::detectors::SCRATCH_STALE_DAYS,
     }
-}
-
-fn write(p: &Path, bytes: usize) {
-    fs::create_dir_all(p.parent().unwrap()).unwrap();
-    fs::write(p, vec![7u8; bytes]).unwrap();
-}
-
-/// Sets the mtime of everything under `dir` (and `dir` itself) to `days` ago.
-fn age_tree(dir: &Path, days: u64) {
-    let t = SystemTime::now() - Duration::from_secs(days * 86_400);
-    fn walk(p: &Path, t: SystemTime) {
-        let meta = fs::symlink_metadata(p).unwrap();
-        if meta.is_dir() {
-            for e in fs::read_dir(p).unwrap() {
-                walk(&e.unwrap().path(), t);
-            }
-        }
-        if !meta.file_type().is_symlink() {
-            fs::File::open(p).unwrap().set_modified(t).unwrap();
-        }
-    }
-    walk(dir, t);
 }
 
 fn detect(home: &Path, env: &[(&str, String)], tools: &[&str]) -> HashMap<PathBuf, Finding> {

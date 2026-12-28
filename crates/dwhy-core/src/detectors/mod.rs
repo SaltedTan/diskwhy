@@ -2,6 +2,7 @@
 
 mod apt_cache;
 mod cargo_target;
+mod dir;
 mod docker;
 mod docker_logs;
 mod git_worktree;
@@ -18,7 +19,9 @@ mod venv;
 use std::io::Read;
 use std::path::Path;
 
-use crate::detect::Detector;
+use crate::detect::{Detector, shell_quote};
+use crate::report::{Action, ActionKind};
+use crate::units::human;
 
 pub use apt_cache::AptCache;
 pub use cargo_target::CargoTarget;
@@ -27,7 +30,7 @@ pub use docker::{
     DockerVolume, docker_presence, object_id,
 };
 pub(crate) use docker::{
-    container_name, image_label, image_label_from_tags, image_named, short_id,
+    container_name, image_label, image_label_from_tags, image_named, short_id, volume_users,
 };
 pub use docker_logs::{DockerLogs, MIN_LOG_BYTES};
 pub use git_worktree::{
@@ -43,6 +46,27 @@ pub use tool_versions::ToolVersions;
 pub use trash::{TRASH_RECENT_DAYS, Trash};
 pub use user_cache::{RECENT_HOURS, UserCache};
 pub use venv::Venv;
+
+fn command_action(argv: Vec<String>) -> Action {
+    Action {
+        kind: ActionKind::Command,
+        text: argv
+            .iter()
+            .map(|a| shell_quote(a))
+            .collect::<Vec<_>>()
+            .join(" "),
+        argv: Some(argv),
+    }
+}
+
+fn note_hardlinks(reason: &mut String, shared: u64) {
+    if shared > 0 {
+        reason.push_str(&format!(
+            "; {} more is hardlinked elsewhere and is not freed",
+            human(shared)
+        ));
+    }
+}
 
 /// Every detector that is built, in catalog order.
 pub fn registry() -> Vec<Box<dyn Detector>> {

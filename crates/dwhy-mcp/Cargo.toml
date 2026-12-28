@@ -12,10 +12,6 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
-[[bin]]
-name = "dwhy-mcp"
-path = "src/main.rs"
-
 [dependencies]
 dwhy-core.workspace = true
 clap.workspace = true

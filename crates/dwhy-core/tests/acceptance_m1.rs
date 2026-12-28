@@ -3,11 +3,12 @@
 //! M1 detectors running together. Needs `git` on PATH. Docker comes from
 //! the fixed snapshot in tests/data; no daemon is contacted.
 
+pub mod common;
+
+use common::{age_tree, file, git::git, now, project::trash_date, scan_tree_4 as scan_tree};
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dwhy_core::detect::{DetectContext, Detector, run_with};
 use dwhy_core::detectors::{
@@ -15,39 +16,12 @@ use dwhy_core::detectors::{
     NodeModules, StaleTree, ToolVersions, Trash, UserCache, Venv,
 };
 use dwhy_core::docker::{self, Info, Snapshot, Source};
-use dwhy_core::mounts::MountTable;
 use dwhy_core::report::{DockerSocket, Finding, Tier, ToolStatus};
-use dwhy_core::scan::{self, Progress, ScanOptions};
-use dwhy_core::tree::ScanTree;
 
 const MB: usize = 1 << 20;
 
 const CARGO_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n\
 # This file is a cache directory tag created by cargo.\n";
-
-fn scan_tree(root: &Path) -> ScanTree {
-    let roots = scan::prepare_roots(&[root.to_path_buf()], true).unwrap();
-    let opts = ScanOptions {
-        min_dir_bytes: 0,
-        threads: 4,
-        ..ScanOptions::default()
-    };
-    scan::scan(
-        &roots,
-        &opts,
-        &MountTable::read().unwrap(),
-        &Progress::default(),
-    )
-    .unwrap()
-    .tree
-}
-
-fn now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64
-}
 
 fn snapshot() -> Snapshot {
     let df = docker::parse_system_df(include_bytes!("data/docker-system-df.json")).unwrap();
@@ -83,73 +57,9 @@ fn ctx(home: &Path) -> DetectContext {
     }
 }
 
-fn file(path: &Path, size: usize) {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, vec![7u8; size]).unwrap();
-}
-
 fn text(path: &Path, body: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, body).unwrap();
-}
-
-/// Sets the mtime of `dir` and everything in it to `days` days ago.
-fn age_tree(dir: &Path, days: u64) {
-    let t = SystemTime::now() - Duration::from_secs(days * 86_400);
-    fn walk(p: &Path, t: SystemTime) {
-        let meta = fs::symlink_metadata(p).unwrap();
-        if meta.is_dir() {
-            for e in fs::read_dir(p).unwrap() {
-                walk(&e.unwrap().path(), t);
-            }
-        }
-        if !meta.file_type().is_symlink() {
-            fs::File::open(p).unwrap().set_modified(t).unwrap();
-        }
-    }
-    walk(dir, t);
-}
-
-/// Runs git in `dir` with no user or system config.
-fn git(dir: &Path, args: &[&str]) {
-    let st = Command::new("git")
-        .args([
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "init.defaultBranch=main",
-        ])
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_AUTHOR_NAME", "t")
-        .env("GIT_AUTHOR_EMAIL", "t@example.com")
-        .env("GIT_COMMITTER_NAME", "t")
-        .env("GIT_COMMITTER_EMAIL", "t@example.com")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_COMMON_DIR")
-        .env_remove("GIT_OBJECT_DIRECTORY")
-        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
-        .status()
-        .unwrap();
-    assert!(st.success(), "git {args:?}");
-}
-
-/// `YYYY-MM-DDThh:mm:ss` for `days` days ago, in UTC.
-fn trash_date(days: u64) -> String {
-    let t = time::OffsetDateTime::from_unix_timestamp(now() - (days * 86_400) as i64).unwrap();
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
-        t.year(),
-        u8::from(t.month()),
-        t.day(),
-        t.hour(),
-        t.minute(),
-        t.second()
-    )
 }
 
 /// One expected finding: the row of docs/ACCEPTANCE-M1.md, the detector,

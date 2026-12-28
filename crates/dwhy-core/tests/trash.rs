@@ -1,43 +1,19 @@
 //! `trash` on fake trash directories.
 
+pub mod common;
+
+use common::{file, now, project::trash_date as date, scan_tree_4 as scan_tree};
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use dwhy_core::detect::{self, DetectContext, Detector, finding_id};
 use dwhy_core::detectors::{TRASH_RECENT_DAYS, Trash, registry};
-use dwhy_core::mounts::MountTable;
 use dwhy_core::report::{ActionKind, DockerSocket, Finding, GuardStatus, Tier};
-use dwhy_core::scan::{self, Progress, ScanOptions};
-use dwhy_core::tree::ScanTree;
 
 const MB: usize = 1 << 20;
 const UID: u32 = 4242;
-
-fn scan_tree(root: &Path) -> ScanTree {
-    let roots = scan::prepare_roots(&[root.to_path_buf()], true).unwrap();
-    let opts = ScanOptions {
-        min_dir_bytes: 0,
-        threads: 4,
-        ..ScanOptions::default()
-    };
-    scan::scan(
-        &roots,
-        &opts,
-        &MountTable::read().unwrap(),
-        &Progress::default(),
-    )
-    .unwrap()
-    .tree
-}
-
-fn now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64
-}
 
 fn ctx(home: &Path) -> DetectContext {
     DetectContext {
@@ -62,11 +38,8 @@ fn ctx(home: &Path) -> DetectContext {
 fn detect_with(root: &Path, home: &Path, env: &[(&str, &str)], mounts: &[&Path]) -> Vec<Finding> {
     let d = Trash::with_env(env.iter().map(|(k, v)| (k.to_string(), v.to_string())))
         .with_mount_roots(mounts.iter().map(|p| p.to_path_buf()).collect());
-    let mut f = d
-        .detect(&scan_tree(root), &ctx(home))
-        .expect("trash never fails");
-    f.sort_by(|a, b| a.path.cmp(&b.path));
-    f
+    d.detect(&scan_tree(root), &ctx(home))
+        .expect("trash never fails")
 }
 
 fn detect(home: &Path) -> Vec<Finding> {
@@ -81,25 +54,6 @@ fn paths(f: &[Finding]) -> Vec<String> {
 
 fn s(p: &Path) -> String {
     p.to_string_lossy().into_owned()
-}
-
-fn file(path: &Path, size: usize) {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, vec![7u8; size]).unwrap();
-}
-
-/// `YYYY-MM-DDThh:mm:ss` for `days` days ago, in UTC.
-fn date(days: u64) -> String {
-    let t = time::OffsetDateTime::from_unix_timestamp(now() - (days * 86_400) as i64).unwrap();
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
-        t.year(),
-        u8::from(t.month()),
-        t.day(),
-        t.hour(),
-        t.minute(),
-        t.second()
-    )
 }
 
 /// A trash directory holding `items`: (name, size, days since trashed).

@@ -31,7 +31,7 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::detect::{Candidate, DetectContext, Detector, age, finding_id, rfc3339, shell_quote};
 use crate::gitcmd::Git;
-use crate::report::{Action, ActionKind, Finding, GuardResult, GuardStatus, Recovery, Tier};
+use crate::report::{Action, Finding, GuardResult, GuardStatus, Recovery, Tier};
 use crate::tree::{Markers, NodeId, ScanTree};
 use crate::units::human;
 
@@ -60,37 +60,7 @@ pub struct WorktreeEntry {
 /// Parses `git worktree list --porcelain` output. The first entry is the
 /// main worktree.
 pub fn parse_porcelain(out: &str) -> Vec<WorktreeEntry> {
-    let mut entries = Vec::new();
-    let mut cur: Option<WorktreeEntry> = None;
-    for line in out.lines() {
-        if line.is_empty() {
-            entries.extend(cur.take());
-            continue;
-        }
-        let (key, val) = line.split_once(' ').unwrap_or((line, ""));
-        if key == "worktree" {
-            entries.extend(cur.take());
-            cur = Some(WorktreeEntry {
-                path: PathBuf::from(val),
-                ..WorktreeEntry::default()
-            });
-            continue;
-        }
-        let Some(e) = cur.as_mut() else {
-            continue;
-        };
-        match key {
-            "HEAD" => e.head = Some(val.to_string()),
-            "branch" => e.branch = Some(val.strip_prefix("refs/heads/").unwrap_or(val).to_string()),
-            "detached" => e.detached = true,
-            "bare" => e.bare = true,
-            "locked" => e.locked = Some(val.to_string()),
-            "prunable" => e.prunable = Some(val.to_string()),
-            _ => {}
-        }
-    }
-    entries.extend(cur);
-    entries
+    parse_fields(out.lines().map(str::as_bytes))
 }
 
 /// Parses `git worktree list --porcelain -z` output: fields end with NUL
@@ -98,17 +68,14 @@ pub fn parse_porcelain(out: &str) -> Vec<WorktreeEntry> {
 /// bytes, so a name that is not valid UTF-8 survives; the other fields are
 /// text. The first entry is the main worktree.
 pub fn parse_porcelain_z(out: &[u8]) -> Vec<WorktreeEntry> {
-    parse_porcelain_delimited(out, b'\0')
+    parse_fields(out.split(|&b| b == b'\0'))
 }
 
-/// Parses porcelain output whose fields end with `delim`: NUL for `-z`, a
-/// newline for git before 2.36, which has no `-z` and prints paths
-/// unquoted, so their raw bytes survive there too.
-fn parse_porcelain_delimited(out: &[u8], delim: u8) -> Vec<WorktreeEntry> {
+fn parse_fields<'a>(fields: impl Iterator<Item = &'a [u8]>) -> Vec<WorktreeEntry> {
     let text = |v: &[u8]| String::from_utf8_lossy(v).into_owned();
     let mut entries = Vec::new();
     let mut cur: Option<WorktreeEntry> = None;
-    for field in out.split(|&b| b == delim) {
+    for field in fields {
         if field.is_empty() {
             entries.extend(cur.take());
             continue;
@@ -256,7 +223,8 @@ fn list(git: Git<'_>, repo: &Path) -> Result<Vec<WorktreeEntry>, String> {
         Ok(out) => Ok(parse_porcelain_z(&out)),
         Err(_) => {
             let out = crate::gitcmd::run_bytes(git, repo, &["worktree", "list", "--porcelain"])?;
-            Ok(parse_porcelain_delimited(&out, b'\n'))
+            // Older Git prints unquoted paths. Split the raw bytes to preserve them.
+            Ok(parse_fields(out.split(|&b| b == b'\n')))
         }
     }
 }
@@ -271,15 +239,7 @@ fn git_action(git: &str, repo: &Path, args: &[&str]) -> Action {
         repo.to_string_lossy().into_owned(),
     ];
     argv.extend(args.iter().map(|s| s.to_string()));
-    Action {
-        kind: ActionKind::Command,
-        text: argv
-            .iter()
-            .map(|a| shell_quote(a))
-            .collect::<Vec<_>>()
-            .join(" "),
-        argv: Some(argv),
-    }
+    super::command_action(argv)
 }
 
 fn describe(e: &WorktreeEntry) -> String {
@@ -322,12 +282,7 @@ impl GitWorktree {
                 describe(e),
                 human(bytes)
             );
-            if n.shared > 0 {
-                reason.push_str(&format!(
-                    "; {} more is hardlinked elsewhere and is not freed",
-                    human(n.shared)
-                ));
-            }
+            super::note_hardlinks(&mut reason, n.shared);
             reason.push_str(&format!(
                 "); nothing written for {}",
                 age(ctx.now, n.newest_mtime)

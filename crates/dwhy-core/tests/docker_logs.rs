@@ -3,54 +3,23 @@
 //! `/containers/{id}/json`, trimmed to the fields diskwhy reads), never the
 //! machine's daemon.
 
+pub mod common;
+
+use common::{base, now, scan_tree};
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, symlink};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use dwhy_core::detect::{self, CATALOG, DetectContext, Detector, finding_id, rfc3339};
 use dwhy_core::detectors::{DockerLogs, MIN_LOG_BYTES};
 use dwhy_core::docker::GetError;
-use dwhy_core::mounts::MountTable;
 use dwhy_core::report::{ActionKind, DetectorAvailability, DockerSocket, Tier};
-use dwhy_core::scan::{self, Progress, ScanOptions};
-use dwhy_core::tree::ScanTree;
 use serde_json::json;
 
 const MIB: u64 = 1 << 20;
 /// The threshold most tests use, so fixtures stay small.
 const MIN: u64 = MIB;
-
-fn base() -> (tempfile::TempDir, PathBuf) {
-    let t = tempfile::tempdir().unwrap();
-    let p = fs::canonicalize(t.path()).unwrap();
-    (t, p)
-}
-
-fn scan_tree(root: &Path) -> ScanTree {
-    let roots = scan::prepare_roots(&[root.to_path_buf()], true).unwrap();
-    let opts = ScanOptions {
-        min_dir_bytes: 0,
-        threads: 2,
-        ..ScanOptions::default()
-    };
-    scan::scan(
-        &roots,
-        &opts,
-        &MountTable::read().unwrap(),
-        &Progress::default(),
-    )
-    .unwrap()
-    .tree
-}
-
-fn now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64
-}
 
 fn ctx(root: bool, socket: DockerSocket) -> DetectContext {
     DetectContext {
@@ -176,9 +145,7 @@ fn detect_with(
     min: u64,
 ) -> Result<Vec<dwhy_core::report::Finding>, String> {
     let tree = scan_tree(b);
-    DockerLogs::with_responses(resp, min)
-        .detect_candidates(&tree, &root_ctx())
-        .map(|cs| cs.into_iter().map(|c| c.finding).collect())
+    DockerLogs::with_responses(resp, min).detect(&tree, &root_ctx())
 }
 
 #[test]
@@ -368,14 +335,8 @@ fn ignores_lookalikes() {
     fs::create_dir_all(log_path(&b, &dir.id)).unwrap();
     write(&log_path(&b, &dir.id).join("x"), 2 * MIB);
     // Not a container id.
-    let short = C {
-        id: "abc".into(),
-        ..C::new(&b, id(8), "short")
-    };
-    write(
-        &docker_root(&b).join("containers/abc/abc-json.log"),
-        2 * MIB,
-    );
+    let short = C::new(&b, "abc".into(), "short");
+    write(&log_path(&b, &short.id), 2 * MIB);
 
     // The control: a log that is reported.
     let ok = C::new(&b, id(9), "ok");

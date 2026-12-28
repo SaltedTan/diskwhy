@@ -402,8 +402,7 @@ impl Server {
             let req = ops::DiffRequest {
                 paths,
                 since: p.since.unwrap_or_else(|| "last".into()),
-                min_change: size_arg("min_change", Some(p.min_change.as_deref().unwrap_or("10M")))?
-                    .unwrap_or_default(),
+                min_change: size_arg("min_change", p.min_change.as_deref())?.unwrap_or(10 << 20),
                 cross_filesystems,
                 no_detectors: p.no_detectors.unwrap_or(false),
                 detectors: p.detectors,
@@ -437,8 +436,7 @@ impl Server {
             let req = ops::WatchRequest {
                 paths: paths(p.paths),
                 window_secs,
-                min_change: size_arg("min_change", Some(p.min_change.as_deref().unwrap_or("1M")))?
-                    .unwrap_or_default(),
+                min_change: size_arg("min_change", p.min_change.as_deref())?.unwrap_or(1 << 20),
                 cross_filesystems: p.cross_filesystems.unwrap_or(false),
                 no_docker: p.no_docker.unwrap_or(false),
             };

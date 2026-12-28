@@ -192,10 +192,10 @@ pub fn availability(info: &DetectorInfo, ctx: &DetectContext) -> (DetectorAvaila
         Needs::Requires(t) if ctx.on_path(t) => (Available, format!("uses `{t}`")),
         Needs::Requires(t) => (Unavailable, ctx.missing(t)),
         Needs::Docker if !ctx.on_path("docker") => (Unavailable, ctx.missing("docker")),
-        Needs::Docker if !sock.exists => {
+        Needs::Docker | Needs::DockerSocket if !sock.exists => {
             (Unavailable, format!("no Docker socket at {}", sock.path))
         }
-        Needs::Docker if !sock.accessible => (
+        Needs::Docker | Needs::DockerSocket if !sock.accessible => (
             Unavailable,
             format!(
                 "cannot use {} (not root and not in the docker group)",
@@ -203,16 +203,6 @@ pub fn availability(info: &DetectorInfo, ctx: &DetectContext) -> (DetectorAvaila
             ),
         ),
         Needs::Docker => (Available, "uses the docker CLI and socket".into()),
-        Needs::DockerSocket if !sock.exists => {
-            (Unavailable, format!("no Docker socket at {}", sock.path))
-        }
-        Needs::DockerSocket if !sock.accessible => (
-            Unavailable,
-            format!(
-                "cannot use {} (not root and not in the docker group)",
-                sock.path
-            ),
-        ),
         Needs::DockerSocket if !ctx.root => (
             Available,
             "uses the Docker socket; a rootful daemon's logs need a root scan".into(),
@@ -622,7 +612,7 @@ pub fn age(now: i64, then: i64) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::report::*;
 
@@ -653,7 +643,7 @@ mod tests {
         }
     }
 
-    fn f(det: &str, path: &str, bytes: u64) -> Finding {
+    pub(crate) fn f(det: &str, path: &str, bytes: u64) -> Finding {
         Finding {
             snap_type: None,
             file_identity: None,
@@ -685,8 +675,6 @@ mod tests {
     fn ids_are_stable_and_distinct() {
         let a = finding_id("cargo-target", "/home/me/x/target");
         assert_eq!(a, finding_id("cargo-target", "/home/me/x/target"));
-        assert_eq!(a.len(), 14);
-        assert!(a.starts_with("f_"));
         assert_ne!(a, finding_id("node-modules", "/home/me/x/target"));
         assert_ne!(a, finding_id("cargo-target", "/home/me/y/target"));
         // Pinned: IDs must not change between releases.

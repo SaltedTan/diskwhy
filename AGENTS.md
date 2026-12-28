@@ -52,7 +52,7 @@ cargo build --locked --release --target x86_64-unknown-linux-musl -p dwhy-cli -p
 cargo build --locked --release --target aarch64-unknown-linux-musl -p dwhy-cli -p dwhy-mcp   # static aarch64 binaries, as in CI
 ```
 
-CI (`.github/workflows/ci.yml`) runs exactly these checks. All of them must pass before you push.
+CI (`.github/workflows/ci.yml`) runs these checks, plus crate packaging (`.github/scripts/check.sh`) and static binary checks (`.github/scripts/check-musl.sh`). All of the commands above must pass before you push.
 
 ## Safety rules (non-negotiable)
 

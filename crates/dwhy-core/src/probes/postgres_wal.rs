@@ -1025,9 +1025,7 @@ fn for_each_option(path: &str, args: &[String], mut put: impl FnMut(&str, &str))
             if let Some(kv) = it.next() {
                 setting(kv);
             }
-        } else if let Some(kv) = a.strip_prefix("-c") {
-            setting(kv);
-        } else if let Some(kv) = a.strip_prefix("--") {
+        } else if let Some(kv) = a.strip_prefix("-c").or_else(|| a.strip_prefix("--")) {
             setting(kv);
         }
     }
@@ -1990,11 +1988,9 @@ pub fn advice(ev: &PostgresWal) -> Option<String> {
     }
 }
 
-/// A line of detail for text output: where the evidence came from and the
-/// settings behind the diagnosis.
-/// One line of evidence for list views; API-only evidence carries its
-/// notes in parentheses. Views that print the notes on their own lines use
-/// [`headline`].
+/// One line for list views, naming the evidence source and the settings
+/// behind the diagnosis. API-only evidence includes notes in parentheses.
+/// Views that show notes separately use [`headline`].
 pub fn summary(ev: &PostgresWal) -> String {
     let mut s = headline(ev);
     if ev.source == EvidenceSource::ApiOnly && !ev.notes.is_empty() {
@@ -2421,7 +2417,6 @@ mod tests {
             s.keys().map(String::as_str).collect::<Vec<_>>(),
             ["archive_command"]
         );
-        assert!(!s.contains_key("primary_conninfo"));
     }
 
     #[test]

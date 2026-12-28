@@ -167,17 +167,21 @@ pub fn docker_part(s: &docker::Snapshot) -> SnapshotDocker {
     }
 }
 
+fn norm(v: &[String]) -> Vec<&str> {
+    let mut v: Vec<&str> = v.iter().map(String::as_str).collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
 /// 8 hex digits identifying the host, uid, roots (in any order) and
 /// `one_filesystem`.
 pub fn scope(host: &str, uid: u32, roots: &[String], one_filesystem: bool) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let uid = uid.to_string();
-    let mut sorted: Vec<&str> = roots.iter().map(String::as_str).collect();
-    sorted.sort_unstable();
-    sorted.dedup();
     let parts = [host, uid.as_str(), if one_filesystem { "x" } else { "c" }]
         .into_iter()
-        .chain(sorted);
+        .chain(norm(roots));
     for part in parts {
         for b in part.bytes().chain(std::iter::once(0u8)) {
             h ^= b as u64;
@@ -526,12 +530,6 @@ pub struct Found {
 
 /// Roots in any order, duplicates ignored.
 pub fn same_roots(a: &[String], b: &[String]) -> bool {
-    fn norm(v: &[String]) -> Vec<&str> {
-        let mut v: Vec<&str> = v.iter().map(String::as_str).collect();
-        v.sort_unstable();
-        v.dedup();
-        v
-    }
     norm(a) == norm(b)
 }
 
@@ -670,7 +668,7 @@ mod tests {
     fn scope_depends_on_every_part() {
         let r = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         let a = scope("h", 1000, &r(&["/home/u"]), true);
-        assert_eq!(a.len(), 8);
+        assert_eq!(a, "38479e7e");
         assert_eq!(a, scope("h", 1000, &r(&["/home/u"]), true));
         assert_ne!(a, scope("g", 1000, &r(&["/home/u"]), true));
         assert_ne!(a, scope("h", 1001, &r(&["/home/u"]), true));

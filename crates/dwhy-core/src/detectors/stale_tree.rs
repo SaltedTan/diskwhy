@@ -132,28 +132,19 @@ impl StaleTree {
         let path = tree.path(id);
         let path_s = path.to_string_lossy().into_owned();
 
-        let mut reason = match location {
-            None => format!(
-                "Scratch location {} ({}) with nothing written in it for {} ({}",
-                path.display(),
-                origin.describe(),
-                age(ctx.now, n.newest_mtime),
-                human(bytes)
-            ),
-            Some(loc) => format!(
-                "Scratch directory in {} ({}) with nothing written in it for {} ({}",
-                tree.path(loc).display(),
-                origin.describe(),
-                age(ctx.now, n.newest_mtime),
-                human(bytes)
-            ),
+        let location = location.map(|id| tree.path(id));
+        let (label, location_path) = match &location {
+            None => ("Scratch location", &path),
+            Some(loc) => ("Scratch directory in", loc),
         };
-        if n.shared > 0 {
-            reason.push_str(&format!(
-                "; {} more is hardlinked elsewhere and is not freed",
-                human(n.shared)
-            ));
-        }
+        let mut reason = format!(
+            "{label} {} ({}) with nothing written in it for {} ({}",
+            location_path.display(),
+            origin.describe(),
+            age(ctx.now, n.newest_mtime),
+            human(bytes)
+        );
+        super::note_hardlinks(&mut reason, n.shared);
         let days = ctx.scratch_stale_days.max(1);
         reason.push_str(&format!(
             "); scratch counts as stale after {days} day{}",

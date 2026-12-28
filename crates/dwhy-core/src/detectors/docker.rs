@@ -8,9 +8,10 @@
 //! unused for [`BUILD_CACHE_AGE_HOURS`], which is `regenerable`: it is a cache,
 //! and the prune command is limited to those records.
 
-use crate::detect::{Candidate, DetectContext, Detector, age, finding_id, rfc3339, shell_quote};
+use crate::detect::{Candidate, DetectContext, Detector, age, finding_id, rfc3339};
 use crate::docker::{Container, Image, Snapshot};
 use crate::report::{Action, ActionKind, Finding, GuardResult, GuardStatus, Recovery, Tier};
+use crate::snapshot::parse_time;
 use crate::tree::ScanTree;
 use crate::units::human;
 
@@ -29,26 +30,11 @@ fn command(ctx: &DetectContext, args: &[&str]) -> Action {
         format!("unix://{}", ctx.docker_socket.path),
     ];
     argv.extend(args.iter().map(|s| s.to_string()));
-    Action {
-        kind: ActionKind::Command,
-        text: argv
-            .iter()
-            .map(|a| shell_quote(a))
-            .collect::<Vec<_>>()
-            .join(" "),
-        argv: Some(argv),
-    }
+    super::command_action(argv)
 }
 
 fn pos(v: i64) -> u64 {
     v.max(0) as u64
-}
-
-/// Seconds since the epoch for an RFC 3339 timestamp from the API.
-fn parse_time(s: &str) -> Option<i64> {
-    time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
-        .ok()
-        .map(|t| t.unix_timestamp())
 }
 
 /// Docker may omit CreatedAt or return a zero time for a volume driver
@@ -145,13 +131,7 @@ pub fn docker_presence(snap: &Snapshot, path: &str) -> Option<DockerPresence> {
             .images
             .as_ref()?
             .iter()
-            .find(|img| {
-                img.repo_tags
-                    .iter()
-                    .flatten()
-                    .any(|t| t == label && t != "<none>:<none>")
-                    || short_id(&img.id) == label
-            })
+            .find(|img| image_tags(img).any(|t| t == label) || short_id(&img.id) == label)
             .map(|img| img.size >= 0)
     } else if let Some(name) = path.strip_prefix("docker://container/") {
         snap.df
@@ -210,6 +190,17 @@ pub fn object_id(snap: &Snapshot, path: &str) -> Option<String> {
     }
 }
 
+fn docker_candidates<I: IntoIterator<Item = Finding>>(
+    ctx: &DetectContext,
+    detect: fn(&Snapshot, &DetectContext) -> I,
+) -> Result<Vec<Candidate>, String> {
+    let snap = ctx.docker.get()?;
+    Ok(detect(&snap, ctx)
+        .into_iter()
+        .map(Candidate::reported)
+        .collect())
+}
+
 pub struct DockerImage;
 
 impl Detector for DockerImage {
@@ -222,11 +213,7 @@ impl Detector for DockerImage {
         _: &ScanTree,
         ctx: &DetectContext,
     ) -> Result<Vec<Candidate>, String> {
-        let snap = ctx.docker.get()?;
-        Ok(images(&snap, ctx)
-            .into_iter()
-            .map(Candidate::reported)
-            .collect())
+        docker_candidates(ctx, images)
     }
 }
 
@@ -244,11 +231,6 @@ fn images(snap: &Snapshot, ctx: &DetectContext) -> Vec<Finding> {
         }
         let tags: Vec<&str> = image_tags(img).collect();
         let label = image_label(img);
-        let targets: Vec<&str> = if tags.is_empty() {
-            vec![img.id.as_str()]
-        } else {
-            tags.clone()
-        };
         let mut reason = if tags.is_empty() {
             format!("untagged (dangling) image {label}, not used by any container")
         } else {
@@ -263,7 +245,11 @@ fn images(snap: &Snapshot, ctx: &DetectContext) -> Vec<Finding> {
         }
         reason.push_str(&format!("; created {} ago", age(ctx.now, img.created)));
         let mut args = vec!["image", "rm"];
-        args.extend(targets);
+        if tags.is_empty() {
+            args.push(&img.id);
+        } else {
+            args.extend(tags.iter().copied());
+        }
         // Whether a tag came from a registry can't be told reliably: with the
         // containerd image store, local builds carry a RepoDigest too.
         let recovery = match tags.first() {
@@ -301,11 +287,7 @@ impl Detector for DockerBuildCache {
         _: &ScanTree,
         ctx: &DetectContext,
     ) -> Result<Vec<Candidate>, String> {
-        let snap = ctx.docker.get()?;
-        Ok(build_cache(&snap, ctx)
-            .into_iter()
-            .map(Candidate::reported)
-            .collect())
+        docker_candidates(ctx, build_cache)
     }
 }
 
@@ -372,11 +354,7 @@ impl Detector for DockerContainer {
         _: &ScanTree,
         ctx: &DetectContext,
     ) -> Result<Vec<Candidate>, String> {
-        let snap = ctx.docker.get()?;
-        Ok(containers(&snap, ctx)
-            .into_iter()
-            .map(Candidate::reported)
-            .collect())
+        docker_candidates(ctx, containers)
     }
 }
 
@@ -424,12 +402,20 @@ impl Detector for DockerVolume {
         _: &ScanTree,
         ctx: &DetectContext,
     ) -> Result<Vec<Candidate>, String> {
-        let snap = ctx.docker.get()?;
-        Ok(volumes(&snap, ctx)
-            .into_iter()
-            .map(Candidate::reported)
-            .collect())
+        docker_candidates(ctx, volumes)
     }
+}
+
+pub(crate) fn volume_users<'a>(snap: &'a Snapshot, volume: &str) -> Vec<(String, &'a str)> {
+    snap.containers()
+        .iter()
+        .filter(|c| {
+            c.mounts
+                .iter()
+                .any(|m| m.kind == "volume" && m.name == volume)
+        })
+        .map(|c| (container_name(c), c.state.as_str()))
+        .collect()
 }
 
 fn volumes(snap: &Snapshot, ctx: &DetectContext) -> Vec<Finding> {
@@ -439,16 +425,7 @@ fn volumes(snap: &Snapshot, ctx: &DetectContext) -> Vec<Finding> {
             continue;
         };
         let bytes = pos(u.size);
-        let users: Vec<(String, &str)> = snap
-            .containers()
-            .iter()
-            .filter(|c| {
-                c.mounts
-                    .iter()
-                    .any(|m| m.kind == "volume" && m.name == v.name)
-            })
-            .map(|c| (container_name(c), c.state.as_str()))
-            .collect();
+        let users = volume_users(snap, &v.name);
         let anonymous = v.name.len() == 64 && v.name.bytes().all(|b| b.is_ascii_hexdigit());
         let created = volume_created(&v.created_at);
         let path = format!("docker://volume/{}", v.name);

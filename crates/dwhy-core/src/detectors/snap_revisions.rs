@@ -64,18 +64,18 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
-use std::mem::MaybeUninit;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use rustix::fs::{AtFlags, FileType, Mode, OFlags, RawDir, Stat};
-use rustix::io::Errno;
+use rustix::fs::{AtFlags, Mode, Stat};
 use serde::Deserialize;
 
+use super::dir::{DIR_FLAGS, entries, is_regular, subdir};
 use crate::detect::{Candidate, DetectContext, Detector, age, finding_id, rfc3339, shell_quote};
 use crate::report::{Action, ActionKind, FileIdentity, Finding, Recovery, Tier};
+use crate::scan::{mtime, nlink};
 use crate::tree::ScanTree;
 use crate::units::human;
 
@@ -443,70 +443,6 @@ impl SnapRevisions {
             .map(|(_, st)| (st.st_dev, st.st_ino))
             .collect()
     }
-}
-
-const DIR_FLAGS: OFlags = OFlags::RDONLY
-    .union(OFlags::DIRECTORY)
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::CLOEXEC);
-
-/// The directory `name` in `dir` and its `fstat`: `Some(None)` when there
-/// is none, `None` when it is there but is a symlink, not a directory, on
-/// another device than `dev`, cannot be opened, or is not the inode just
-/// stat'ed.
-fn subdir(dir: &OwnedFd, name: &[u8], dev: u64) -> Option<Option<(OwnedFd, Stat)>> {
-    let name = OsStr::from_bytes(name);
-    let st = match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(st) => st,
-        Err(Errno::NOENT) => return Some(None),
-        Err(_) => return None,
-    };
-    if FileType::from_raw_mode(st.st_mode) != FileType::Directory || st.st_dev != dev {
-        return None;
-    }
-    let fd = rustix::fs::openat(dir, name, DIR_FLAGS, Mode::empty()).ok()?;
-    let fst = rustix::fs::fstat(&fd).ok()?;
-    ((fst.st_dev, fst.st_ino) == (st.st_dev, st.st_ino)).then_some(Some((fd, fst)))
-}
-
-/// The entries of `dir` on device `dev`, `fstatat`ed without following
-/// symlinks; entries gone before the stat are left out. `None` when the
-/// directory cannot be read to the end.
-fn entries(dir: &OwnedFd, dev: u64) -> Option<Vec<(Vec<u8>, Stat)>> {
-    let mut names: Vec<Vec<u8>> = Vec::new();
-    let mut buf = vec![MaybeUninit::<u8>::uninit(); 16 << 10];
-    let mut raw = RawDir::new(dir, &mut buf);
-    while let Some(ent) = raw.next() {
-        let n = ent.ok()?.file_name().to_bytes().to_vec();
-        if n != b"." && n != b".." {
-            names.push(n);
-        }
-    }
-    let mut out = Vec::with_capacity(names.len());
-    for n in names {
-        match rustix::fs::statat(dir, OsStr::from_bytes(&n), AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(st) if st.st_dev == dev => out.push((n, st)),
-            Ok(_) | Err(Errno::NOENT) => {}
-            Err(_) => return None,
-        }
-    }
-    Some(out)
-}
-
-fn is_regular(st: &Stat) -> bool {
-    FileType::from_raw_mode(st.st_mode) == FileType::RegularFile
-}
-
-/// mtime in seconds; `st_mtime` is narrower than i64 on 32-bit targets.
-#[allow(clippy::unnecessary_cast)]
-fn mtime(st: &Stat) -> i64 {
-    st.st_mtime as i64
-}
-
-/// Link count; `st_nlink` is narrower than u64 on some targets.
-#[allow(clippy::unnecessary_cast)]
-fn nlink(st: &Stat) -> u64 {
-    st.st_nlink as u64
 }
 
 #[cfg(test)]

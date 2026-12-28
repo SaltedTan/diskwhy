@@ -1,43 +1,19 @@
 //! `stale-tree` on temp scratch directories with backdated mtimes.
 
+pub mod common;
+
+use common::{age_tree, file, now, scan_tree_4 as scan_tree};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use dwhy_core::detect::{self, DetectContext, Detector, finding_id};
 use dwhy_core::detectors::{
     SCRATCH_LOCATIONS, SCRATCH_MARKER, SCRATCH_STALE_DAYS, StaleTree, registry,
 };
-use dwhy_core::mounts::MountTable;
 use dwhy_core::report::{ActionKind, DockerSocket, Finding, Tier};
-use dwhy_core::scan::{self, Progress, ScanOptions};
-use dwhy_core::tree::ScanTree;
 
 const MB: usize = 1 << 20;
-
-fn scan_tree(root: &Path) -> ScanTree {
-    let roots = scan::prepare_roots(&[root.to_path_buf()], true).unwrap();
-    let opts = ScanOptions {
-        min_dir_bytes: 0,
-        threads: 4,
-        ..ScanOptions::default()
-    };
-    scan::scan(
-        &roots,
-        &opts,
-        &MountTable::read().unwrap(),
-        &Progress::default(),
-    )
-    .unwrap()
-    .tree
-}
-
-fn now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64
-}
 
 fn ctx(home: Option<&Path>) -> DetectContext {
     DetectContext {
@@ -59,11 +35,7 @@ fn ctx(home: Option<&Path>) -> DetectContext {
 }
 
 fn detect(root: &Path, home: Option<&Path>) -> Vec<Finding> {
-    let mut f = StaleTree
-        .detect(&scan_tree(root), &ctx(home))
-        .expect("stale-tree never fails");
-    f.sort_by(|a, b| a.path.cmp(&b.path));
-    f
+    detect_with(root, home, &[], SCRATCH_STALE_DAYS)
 }
 
 fn paths(f: &[Finding]) -> Vec<String> {
@@ -76,35 +48,12 @@ fn s(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
-/// Writes `size` bytes of non-zero data, so the file really takes space.
-fn file(path: &Path, size: usize) {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, vec![7u8; size]).unwrap();
-}
-
 /// A directory holding one file of `size` bytes, everything in it last
 /// written `days` days ago.
 fn item(dir: &Path, size: usize, days: u64) -> PathBuf {
     file(&dir.join("data.bin"), size);
     age_tree(dir, days);
     dir.to_path_buf()
-}
-
-/// Sets the mtime of `dir` and everything in it to `days` days ago.
-fn age_tree(dir: &Path, days: u64) {
-    let t = SystemTime::now() - Duration::from_secs(days * 86_400);
-    fn walk(p: &Path, t: SystemTime) {
-        let meta = fs::symlink_metadata(p).unwrap();
-        if meta.is_dir() {
-            for e in fs::read_dir(p).unwrap() {
-                walk(&e.unwrap().path(), t);
-            }
-        }
-        if !meta.file_type().is_symlink() {
-            fs::File::open(p).unwrap().set_modified(t).unwrap();
-        }
-    }
-    walk(dir, t);
 }
 
 /// Sets the mtime of `p` alone to `days` days ago.

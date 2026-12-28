@@ -1,5 +1,8 @@
 //! Detector framework and `cargo-target` on temp-dir fixtures.
 
+pub mod common;
+
+use common::{file as write, scan_tree_4 as scan_tree};
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
@@ -7,33 +10,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dwhy_core::detect::{self, DetectContext, Detector};
 use dwhy_core::detectors::CargoTarget;
-use dwhy_core::mounts::MountTable;
 use dwhy_core::report::{
     ActionKind, DetectorAvailability, DockerSocket, Finding, Tier, ToolStatus,
 };
-use dwhy_core::scan::{self, Progress, ScanOptions};
-use dwhy_core::tree::{Markers, ScanTree};
+use dwhy_core::tree::Markers;
 
 const CARGO_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n\
 # This file is a cache directory tag created by cargo.\n\
 # For information about cache directory tags see https://bford.info/cachedir/\n";
-
-fn scan_tree(root: &Path) -> ScanTree {
-    let roots = scan::prepare_roots(&[root.to_path_buf()], true).unwrap();
-    let opts = ScanOptions {
-        min_dir_bytes: 0,
-        threads: 4,
-        ..ScanOptions::default()
-    };
-    scan::scan(
-        &roots,
-        &opts,
-        &MountTable::read().unwrap(),
-        &Progress::default(),
-    )
-    .unwrap()
-    .tree
-}
 
 fn ctx(cargo: Option<&str>) -> DetectContext {
     DetectContext {
@@ -60,11 +44,6 @@ fn ctx(cargo: Option<&str>) -> DetectContext {
         scratch_paths: Vec::new(),
         scratch_stale_days: dwhy_core::detectors::SCRATCH_STALE_DAYS,
     }
-}
-
-fn write(p: &Path, bytes: usize) {
-    fs::create_dir_all(p.parent().unwrap()).unwrap();
-    fs::write(p, vec![7u8; bytes]).unwrap();
 }
 
 /// A crate at `dir` with a target dir `target_name` holding `mb` MiB.
@@ -150,6 +129,9 @@ fn action_text_is_shell_quoted_but_argv_is_raw() {
     );
 
     let f = cargo_findings(&root, None);
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].action.kind, ActionKind::RemovePath);
+    assert!(f[0].action.argv.is_none());
     assert_eq!(
         f[0].action.text,
         format!("remove '{target_s}' (cargo not found)")
@@ -157,14 +139,14 @@ fn action_text_is_shell_quoted_but_argv_is_raw() {
 }
 
 #[test]
-fn falls_back_to_path_removal_without_cargo() {
-    let t = tempfile::tempdir().unwrap();
-    let root = fs::canonicalize(t.path()).unwrap();
-    cargo_crate(&root.join("app"), "target", 2, Some(CARGO_TAG));
-    let f = cargo_findings(&root, None);
-    assert_eq!(f.len(), 1);
-    assert_eq!(f[0].action.kind, ActionKind::RemovePath);
-    assert!(f[0].action.argv.is_none());
+fn system_detectors_are_registered() {
+    let detectors = dwhy_core::detectors::registry();
+    for name in ["apt-cache", "journald", "old-kernels", "snap-revisions"] {
+        assert!(
+            detectors.iter().any(|d| d.name() == name),
+            "missing detector {name}"
+        );
+    }
 }
 
 #[test]

@@ -52,9 +52,7 @@ pub trait Frontend {
     ) -> std::result::Result<ScanResult, ScanError>;
 
     /// Shows `msg` as what is happening now; `None` clears it.
-    fn status(&self, msg: Option<&str>) {
-        let _ = msg;
-    }
+    fn status(&self, _msg: Option<&str>) {}
 
     /// Stop between phases, especially before starting a write.
     fn check_cancelled(&self) -> Result<()> {
@@ -229,7 +227,6 @@ pub fn scan(req: &ScanRequest, fe: &dyn Frontend) -> Result<ScanOutcome> {
         )
         .map_err(|e| e.to_string())?;
 
-    // Default threshold: 1% of what was scanned, between 1M and 100M.
     let threshold = req
         .min_size
         .unwrap_or_else(|| (result.totals().allocated / 100).clamp(1 << 20, 100 << 20));
@@ -582,7 +579,6 @@ pub fn explain(
             (p, Some(ScanTree::default()), Some(only), None)
         }
         Place::Path(p) => {
-            // Docker detectors never claim a filesystem path: don't wait on the daemon.
             let only = explain::filesystem_selection(detectors);
             if only.is_empty() {
                 notes.push("no filesystem detector selected (--detectors)".into());

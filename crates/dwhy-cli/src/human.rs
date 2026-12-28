@@ -10,8 +10,8 @@ use dwhy_core::explain;
 use dwhy_core::probes::postgres_wal;
 use dwhy_core::report::{
     ApplyOutcome, ApplyReport, AuditEvent, AuditReport, Change, ChangeKind, DetectorAvailability,
-    DiffReport, DirEntry, DoctorReport, ExplainReport, Finding, FsReport, GuardStatus, Plan,
-    PlanGoal, Rate, ScanReport, SkipReason, Tier, WatchReport,
+    DiffReport, DirEntry, DoctorReport, ExplainReport, Finding, FindingsSummary, FsReport,
+    GuardStatus, Plan, PlanGoal, Rate, ScanReport, SkipReason, Tier, WatchReport,
 };
 use dwhy_core::units::{age, human, signed, thousands};
 
@@ -252,12 +252,7 @@ pub fn render_diff(w: &mut impl Write, d: &DiffReport, top: usize) -> io::Result
             )?;
         }
     }
-    if !d.notes.is_empty() {
-        writeln!(w)?;
-    }
-    for n in &d.notes {
-        writeln!(w, "note: {}", escape_controls(n))?;
-    }
+    render_notes(w, &d.notes)?;
     if let Some(snap) = &d.snapshot {
         writeln!(w)?;
         writeln!(
@@ -344,13 +339,7 @@ pub fn render_watch(w: &mut impl Write, r: &WatchReport, top: usize) -> io::Resu
             )?;
         }
     }
-    if !r.notes.is_empty() {
-        writeln!(w)?;
-    }
-    for n in &r.notes {
-        writeln!(w, "note: {}", escape_controls(n))?;
-    }
-    Ok(())
+    render_notes(w, &r.notes)
 }
 
 /// One finding in full: what it is, the probe's evidence, every guard,
@@ -494,7 +483,6 @@ fn render_notes(w: &mut impl Write, notes: &[String]) -> io::Result<()> {
     Ok(())
 }
 
-/// Summary of a plan: its items by tier, what is blocked, and how to apply it.
 /// The goal line of a `--free` plan, and when it falls short, what the
 /// tiers above its ceiling hold (unguarded, so stated as such).
 fn render_goal(w: &mut impl Write, goal: &PlanGoal) -> io::Result<()> {
@@ -576,13 +564,8 @@ pub fn render_plan(
         }
         writeln!(w, "  {}", tier_name(tier))?;
         for f in in_tier {
-            writeln!(
-                w,
-                "  {:>8}  {:<13} {}",
-                human(f.bytes),
-                escape_controls(&f.detector),
-                escape_controls(&f.path)
-            )?;
+            render_finding_prefix(w, f)?;
+            writeln!(w)?;
             writeln!(
                 w,
                 "  {:>8}  {:<13} {} → {}",
@@ -606,23 +589,9 @@ pub fn render_plan(
     if !p.blocked.is_empty() {
         writeln!(w, "  blocked (not in the plan: a guard failed)")?;
         for f in &p.blocked {
-            writeln!(
-                w,
-                "  {:>8}  {:<13} {}",
-                human(f.bytes),
-                escape_controls(&f.detector),
-                escape_controls(&f.path)
-            )?;
-            for g in f.guards.iter().filter(|g| g.status == GuardStatus::Block) {
-                writeln!(
-                    w,
-                    "  {:>8}  {:<13} blocked by {}: {}",
-                    "",
-                    "",
-                    escape_controls(&g.name),
-                    escape_controls(&g.detail)
-                )?;
-            }
+            render_finding_prefix(w, f)?;
+            writeln!(w)?;
+            render_blocking_guards(w, f)?;
         }
     }
     // A goal already lists what the tiers above hold.
@@ -664,14 +633,12 @@ pub fn render_plan(
 }
 
 /// The items of an apply, and a summary line unless `items_only` (the
-/// preview before the y/N question, which says the rest). `would_free` is
-/// a dry run's bytes from its checks ([`apply::summary_with_would_free`]).
+/// preview before the y/N question, which says the rest).
 pub fn render_apply(
     w: &mut impl Write,
     r: &ApplyReport,
     audit: Option<&Path>,
     items_only: bool,
-    would_free: Option<u64>,
 ) -> io::Result<()> {
     for i in &r.items {
         // An item's fields can come from a hand-edited plan file (an item
@@ -698,25 +665,35 @@ pub fn render_apply(
     if items_only {
         return Ok(());
     }
-    writeln!(w, "{}", apply::summary_with_would_free(r, would_free))?;
+    writeln!(w, "{}", apply::summary(r))?;
     if let Some(p) = audit {
         writeln!(w, "audit log: {}", escape_controls(&p.to_string_lossy()))?;
     }
     Ok(())
 }
 
-/// What the findings' actions can free, and how many findings were left
-/// out of that total: advice-only ones (such as an in-use volume) and
-/// blocked ones (a guard such as `recent-write` failed).
-fn reclaimable(findings: &[&Finding]) -> (String, String) {
-    let advice = findings.iter().filter(|f| f.is_advice()).count() as u64;
-    let blocked = findings.iter().filter(|f| f.tier == Tier::Blocked).count() as u64;
-    let bytes: u64 = findings
-        .iter()
-        .filter(|f| f.is_reclaimable())
-        .map(|f| f.own_bytes())
-        .sum();
-    (human(bytes), reclaimable_note(advice, blocked))
+fn render_finding_prefix(w: &mut impl Write, f: &Finding) -> io::Result<()> {
+    write!(
+        w,
+        "  {:>8}  {:<13} {}",
+        human(f.bytes),
+        escape_controls(&f.detector),
+        escape_controls(&f.path)
+    )
+}
+
+fn render_blocking_guards(w: &mut impl Write, f: &Finding) -> io::Result<()> {
+    for g in f.guards.iter().filter(|g| g.status == GuardStatus::Block) {
+        writeln!(
+            w,
+            "  {:>8}  {:<13} blocked by {}: {}",
+            "",
+            "",
+            escape_controls(&g.name),
+            escape_controls(&g.detail)
+        )?;
+    }
+    Ok(())
 }
 
 fn reclaimable_note(advice: u64, blocked: u64) -> String {
@@ -744,23 +721,21 @@ fn render_findings(
     }
     writeln!(w)?;
     let summary = r.findings_summary.as_ref();
-    let (count, total, note) = match summary {
-        Some(s) => {
-            let advice: u64 = [Tier::Regenerable, Tier::Rebuildable, Tier::Review]
-                .iter()
-                .map(|t| s.by_tier.get(*t).advice_count)
-                .sum();
-            (
-                s.total,
-                human(s.reclaimable_bytes),
-                reclaimable_note(advice, s.by_tier.blocked.count),
-            )
-        }
+    let calculated;
+    let totals = match summary {
+        Some(s) => s,
         None => {
-            let (total, note) = reclaimable(&r.findings.iter().collect::<Vec<_>>());
-            (r.findings.len() as u64, total, note)
+            calculated = FindingsSummary::from_findings(&r.findings);
+            &calculated
         }
     };
+    let advice = [Tier::Regenerable, Tier::Rebuildable, Tier::Review]
+        .iter()
+        .map(|t| totals.by_tier.get(*t).advice_count)
+        .sum();
+    let note = reclaimable_note(advice, totals.by_tier.blocked.count);
+    let count = totals.total;
+    let total = human(totals.reclaimable_bytes);
     let ran = r.detectors.iter().filter(|d| d.ran).count();
     writeln!(
         w,
@@ -778,25 +753,17 @@ fn render_findings(
         if in_tier.is_empty() || shown == max {
             continue;
         }
-        let tier_summary = summary.map(|s| s.by_tier.get(tier));
+        let tier_summary = totals.by_tier.get(tier);
         if tier == Tier::Blocked {
-            let bytes: u64 = match tier_summary {
-                Some(t) => t.bytes,
-                None => in_tier.iter().map(|f| f.own_bytes()).sum(),
-            };
+            let bytes = tier_summary.bytes;
             writeln!(
                 w,
                 "  blocked ({}, not offered: a guard failed)",
                 human(bytes)
             )?;
         } else {
-            let (bytes, note) = match tier_summary {
-                Some(t) => (
-                    human(t.reclaimable_bytes),
-                    reclaimable_note(t.advice_count, 0),
-                ),
-                None => reclaimable(&in_tier),
-            };
+            let bytes = human(tier_summary.reclaimable_bytes);
+            let note = reclaimable_note(tier_summary.advice_count, 0);
             writeln!(w, "  {} ({bytes}{note})", tier_name(tier))?;
         }
         for f in in_tier {
@@ -804,13 +771,7 @@ fn render_findings(
                 break;
             }
             shown += 1;
-            write!(
-                w,
-                "  {:>8}  {:<13} {}",
-                human(f.bytes),
-                escape_controls(&f.detector),
-                escape_controls(&f.path)
-            )?;
+            render_finding_prefix(w, f)?;
             match &f.growth {
                 Some(g) if g.bytes_per_day != 0 => {
                     writeln!(w, "  ({}/day)", signed(g.bytes_per_day))?
@@ -829,16 +790,7 @@ fn render_findings(
                     escape_controls(&postgres_wal::summary(ev))
                 )?;
             }
-            for g in f.guards.iter().filter(|g| g.status == GuardStatus::Block) {
-                writeln!(
-                    w,
-                    "  {:>8}  {:<13} blocked by {}: {}",
-                    "",
-                    "",
-                    escape_controls(&g.name),
-                    escape_controls(&g.detail)
-                )?;
-            }
+            render_blocking_guards(w, f)?;
         }
     }
     let more = (r.findings.len() - shown) as u64 + summary.map_or(0, |s| s.omitted);
@@ -1180,45 +1132,29 @@ pub fn render_doctor(w: &mut impl Write, d: &DoctorReport) -> io::Result<()> {
             .collect::<Vec<_>>();
         writeln!(w, "  {:<11} enables {}", "", enables.join(", "))?;
     }
-    writeln!(w)?;
-    writeln!(w, "detectors")?;
     let mark = |s: DetectorAvailability| match s {
         DetectorAvailability::Available => "ok  ",
         DetectorAvailability::Degraded => "part",
         DetectorAvailability::Unavailable => "off ",
         DetectorAvailability::NotImplemented => "todo",
     };
-    for det in &d.detectors {
-        writeln!(
-            w,
-            "  {} {:<19} {:<9} {}",
-            mark(det.status),
-            escape_controls(&det.name),
-            det.milestone,
-            escape_controls(&det.detail)
-        )?;
-    }
-    if !d.probes.is_empty() {
+    let detectors = ("detectors", &d.detectors);
+    let probes = (!d.probes.is_empty()).then_some(("probes", &d.probes));
+    for (label, rows) in std::iter::once(detectors).chain(probes) {
         writeln!(w)?;
-        writeln!(w, "probes")?;
-        for p in &d.probes {
+        writeln!(w, "{label}")?;
+        for row in rows {
             writeln!(
                 w,
                 "  {} {:<19} {:<9} {}",
-                mark(p.status),
-                escape_controls(&p.name),
-                p.milestone,
-                escape_controls(&p.detail)
+                mark(row.status),
+                escape_controls(&row.name),
+                row.milestone,
+                escape_controls(&row.detail)
             )?;
         }
     }
-    if !d.notes.is_empty() {
-        writeln!(w)?;
-        for n in &d.notes {
-            writeln!(w, "note: {}", escape_controls(n))?;
-        }
-    }
-    Ok(())
+    render_notes(w, &d.notes)
 }
 
 /// A command for the terminal (an action, a recovery or a rerun).
@@ -2174,7 +2110,7 @@ mod tests {
         };
         let audit = format!("/a/{EVIL}.jsonl");
         let mut out = Vec::new();
-        render_apply(&mut out, &r, Some(Path::new(&audit)), false, None).unwrap();
+        render_apply(&mut out, &r, Some(Path::new(&audit)), false).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert_escaped(&text);
         for shown in [

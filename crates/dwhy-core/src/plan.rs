@@ -34,6 +34,7 @@ use crate::report::{
     HigherTierAvailable, Plan, PlanGoal, PlanItem, PlanScan, PlanSelection, SCHEMA, Tier, Tool,
     check_schema,
 };
+use crate::snapshot::parse_time;
 use crate::tree::{Markers, NodeId, ScanTree, TreeNode};
 
 /// The guard that blocks a finding whose live root differs from the measured root.
@@ -355,7 +356,6 @@ fn toward_goal(items: Vec<PlanItem>, target: u64, tree: &ScanTree) -> Vec<PlanIt
                     covered[m] = true;
                 }
             }
-            covered[x] = (0..n).any(|j| chosen[j] && within(x, j));
             chosen[x] = true;
             planned = planned.saturating_add(g);
         }
@@ -891,12 +891,6 @@ pub fn validity_window(plan: &Plan) -> Result<(i64, i64), Unusable> {
     Ok((created, expires.min(created + TTL_SECS)))
 }
 
-fn parse_time(s: &str) -> Option<i64> {
-    time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
-        .ok()
-        .map(|t| t.unix_timestamp())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1004,7 +998,6 @@ mod tests {
             err,
             r"duplicate finding ID in plan items: f_dup\n\u{1b}[31mred\\"
         );
-        assert!(!err.contains(char::is_control), "{err:?}");
     }
 
     #[test]

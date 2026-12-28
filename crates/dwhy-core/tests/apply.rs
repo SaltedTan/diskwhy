@@ -1,11 +1,14 @@
 //! Apply: safe path removal, the tier policy, re-checks against the plan,
 //! and the audit log. Everything removed lives in a temp dir.
 
+pub mod common;
+
+use common::{base, git::ctx, project::tree_with_mounted_child, scan_tree};
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use dwhy_core::apply::{self, Audit, AuditInvocation, Check, Env, Policy};
 use dwhy_core::detect::{DetectContext, finding_id};
@@ -16,17 +19,10 @@ use dwhy_core::plan::{self, Selection};
 use dwhy_core::policy::PolicyConfig;
 use dwhy_core::remove::remove_tree;
 use dwhy_core::report::{
-    Action, ActionKind, ApplyOutcome, AuditEvent, AuditRecord, DockerSocket, Finding, GuardResult,
-    GuardStatus, Plan, PlanScan, Recovery, Tier, ToolStatus,
+    Action, ActionKind, ApplyOutcome, AuditEvent, AuditRecord, Finding, GuardResult, GuardStatus,
+    Plan, PlanScan, Recovery, Tier,
 };
-use dwhy_core::scan::{self, Progress, ScanOptions};
 use dwhy_core::tree::ScanTree;
-
-fn base() -> (tempfile::TempDir, PathBuf) {
-    let t = tempfile::tempdir().unwrap();
-    let p = fs::canonicalize(t.path()).unwrap();
-    (t, p)
-}
 
 fn no_mounts() -> MountTable {
     MountTable::default()
@@ -57,22 +53,10 @@ impl Drop for Writable {
 }
 
 fn is_root() -> bool {
-    rustix_euid() == 0
+    rustix::process::geteuid().is_root()
 }
 
-fn rustix_euid() -> u32 {
-    // The test binary's uid, read from /proc to avoid another dependency.
-    let s = fs::read_to_string("/proc/self/status").unwrap();
-    s.lines()
-        .find_map(|l| l.strip_prefix("Uid:"))
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|u| u.parse().ok())
-        .unwrap()
-}
-
-// ---------------------------------------------------------------------------
 // remove_tree
-// ---------------------------------------------------------------------------
 
 #[test]
 fn removes_a_tree_and_only_that_tree() {
@@ -177,57 +161,7 @@ fn a_single_file_root_is_removed() {
     assert!(!f.exists() && b.join("dir").exists());
 }
 
-// ---------------------------------------------------------------------------
 // evaluate / execute
-// ---------------------------------------------------------------------------
-
-fn scan_tree(root: &Path) -> ScanTree {
-    let roots = scan::prepare_roots(&[root.to_path_buf()], true).unwrap();
-    let opts = ScanOptions {
-        min_dir_bytes: 0,
-        threads: 2,
-        ..ScanOptions::default()
-    };
-    scan::scan(
-        &roots,
-        &opts,
-        &MountTable::read().unwrap(),
-        &Progress::default(),
-    )
-    .unwrap()
-    .tree
-}
-
-fn now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64
-}
-
-fn ctx() -> DetectContext {
-    DetectContext {
-        uid: 1000,
-        root: false,
-        home: None,
-        now: now(),
-        tools: vec![ToolStatus {
-            name: "git".into(),
-            path: Some("/usr/bin/git".into()),
-            off_path: None,
-            enables: vec![],
-        }],
-        docker_socket: DockerSocket {
-            path: "/nonexistent".into(),
-            exists: false,
-            accessible: false,
-        },
-        docker: Source::none(),
-        cancel: Default::default(),
-        scratch_paths: Vec::new(),
-        scratch_stale_days: dwhy_core::detectors::SCRATCH_STALE_DAYS,
-    }
-}
 
 fn finding(detector: &str, path: &Path, tier: Tier) -> Finding {
     let path = path.to_string_lossy().into_owned();
@@ -1038,13 +972,8 @@ fn execute_skips_replaced_roots_for_commands_and_path_removal() {
         assert_eq!(c.item.outcome, ApplyOutcome::Skipped);
         assert!(c.item.detail.starts_with("changed since the scan: "));
         assert_eq!(c.item.guards.len(), 1, "{:?}", c.item.guards);
-        let changed = c
-            .item
-            .guards
-            .iter()
-            .find(|g| g.name == "changed-since-scan")
-            .unwrap();
-        assert_eq!(changed.status, GuardStatus::Block);
+        assert_eq!(c.item.guards[0].name, "changed-since-scan");
+        assert_eq!(c.item.guards[0].status, GuardStatus::Block);
         let root = Path::new(&c.item.path);
         assert_eq!(
             fs::read_to_string(root.join("file")).unwrap(),
@@ -1394,40 +1323,6 @@ fn an_item_inside_another_is_counted_once() {
     assert_eq!(r.freed, 10_000);
 }
 
-/// A scan of `outer` and `outer/child` as two roots, as when `child` is
-/// another filesystem in a one-filesystem scan: the mount table names
-/// `child` as a mount point, so the outer walk does not enter it.
-fn tree_with_mounted_child(outer: &Path) -> ScanTree {
-    let child = outer.join("child");
-    let mounts = MountTable {
-        mounts: vec![dwhy_core::mounts::Mount {
-            id: 1,
-            parent: 0,
-            major: 0,
-            minor: 0,
-            root: "/".into(),
-            mount_point: child.clone(),
-            fstype: "ext4".into(),
-            source: "/dev/fixture".into(),
-        }],
-    };
-    let opts = ScanOptions {
-        min_dir_bytes: 0,
-        threads: 2,
-        ..ScanOptions::default()
-    };
-    let tree = scan::scan(
-        &[outer.to_path_buf(), child.clone()],
-        &opts,
-        &mounts,
-        &Progress::default(),
-    )
-    .unwrap()
-    .tree;
-    assert_eq!(tree.parent(tree.find(&child).unwrap()), None, "own root");
-    tree
-}
-
 #[test]
 fn a_separately_scanned_root_below_another_counts_on_its_own_in_apply_totals() {
     let (_t, b) = base();
@@ -1741,6 +1636,26 @@ fn a_lossy_path_or_command_is_never_applied() {
         .unwrap();
     assert!(stale.ready(), "{:?}", stale.item);
 
+    let (_s, state) = base();
+    let mut audit = Audit::open(&state.join("a.jsonl")).unwrap();
+    let mut assert_lossy_blocked = |mut check: Check| {
+        apply::execute(
+            &plan,
+            std::slice::from_mut(&mut check),
+            &mut audit,
+            &no_mounts(),
+            &env(),
+            &mut |_| {},
+        );
+        assert_eq!(check.item.outcome, ApplyOutcome::Skipped);
+        assert!(
+            check.item.detail.starts_with("blocked by path-not-utf8"),
+            "{}",
+            check.item.detail
+        );
+        assert!(check.item.guards.iter().any(|g| g.name == "path-not-utf8"));
+    };
+
     // The last check, right before running: a ready item whose command
     // names a lossy path is not run.
     let marker = b.join("ran\u{FFFD}");
@@ -1750,34 +1665,8 @@ fn a_lossy_path_or_command_is_never_applied() {
         text: "touch".into(),
         argv: Some(vec!["touch".into(), marker.to_string_lossy().into_owned()]),
     };
-    let mut checks = vec![check];
-    let (_s, state) = base();
-    let mut audit = Audit::open(&state.join("a.jsonl")).unwrap();
-    apply::execute(
-        &plan,
-        &mut checks,
-        &mut audit,
-        &no_mounts(),
-        &env(),
-        &mut |_| {},
-    );
-    assert_eq!(checks[0].item.outcome, ApplyOutcome::Skipped);
-    assert!(
-        checks[0]
-            .item
-            .detail
-            .starts_with("blocked by path-not-utf8"),
-        "{}",
-        checks[0].item.detail
-    );
+    assert_lossy_blocked(check);
     assert!(!marker.exists());
-    assert!(
-        checks[0]
-            .item
-            .guards
-            .iter()
-            .any(|g| g.name == "path-not-utf8")
-    );
     assert!(b.join("scratch/file").exists());
 
     // The same for a path removal: a real directory whose name holds
@@ -1797,31 +1686,7 @@ fn a_lossy_path_or_command_is_never_applied() {
         text: format!("remove {}", check.item.path),
         argv: None,
     };
-    let mut checks = vec![check];
-    apply::execute(
-        &plan,
-        &mut checks,
-        &mut audit,
-        &no_mounts(),
-        &env(),
-        &mut |_| {},
-    );
-    assert_eq!(checks[0].item.outcome, ApplyOutcome::Skipped);
-    assert!(
-        checks[0]
-            .item
-            .detail
-            .starts_with("blocked by path-not-utf8"),
-        "{}",
-        checks[0].item.detail
-    );
-    assert!(
-        checks[0]
-            .item
-            .guards
-            .iter()
-            .any(|g| g.name == "path-not-utf8")
-    );
+    assert_lossy_blocked(check);
     assert_eq!(fs::read_to_string(real.join("file")).unwrap(), "keep");
 }
 
@@ -1913,20 +1778,6 @@ fn a_checked_descendant_that_reappears_after_its_childs_removal_blocks_the_paren
 fn docker_volume(name: &str) -> Finding {
     let path = format!("docker://volume/{name}");
     Finding {
-        snap_type: None,
-        file_identity: None,
-        id: finding_id("docker-volume", &path),
-        detector: "docker-volume".into(),
-        probe: None,
-        evidence: None,
-        path,
-        bytes: 4096,
-        nested_bytes: None,
-        last_modified: None,
-        growth: None,
-        tier: Tier::Review,
-        reason: String::new(),
-        guards: Vec::new(),
         action: Action {
             kind: ActionKind::Command,
             text: format!("docker volume rm {name}"),
@@ -1937,10 +1788,7 @@ fn docker_volume(name: &str) -> Finding {
                 name.into(),
             ]),
         },
-        recovery: Recovery {
-            cost: String::new(),
-            how: None,
-        },
+        ..finding("docker-volume", Path::new(&path), Tier::Review)
     }
 }
 
@@ -2035,15 +1883,12 @@ fn a_mismatched_plan_item_is_reported_with_terminal_controls_escaped() {
     assert!(!item.detail.contains(char::is_control));
 }
 
-// ---------------------------------------------------------------------------
 // Policy config: max_tier ceiling and confirm modes
-// ---------------------------------------------------------------------------
 
 fn config(text: &str) -> PolicyConfig {
     PolicyConfig::parse(text, Path::new("/etc/diskwhy/policy.toml")).unwrap()
 }
 
-/// The detail of `detector`'s item.
 fn detail<'a>(checks: &'a [Check], detector: &str) -> &'a str {
     &checks
         .iter()
@@ -2190,9 +2035,7 @@ fn the_config_max_tier_is_a_ceiling_flags_cannot_raise() {
     );
 }
 
-// ---------------------------------------------------------------------------
 // Audit invocation metadata and `dwhy audit`
-// ---------------------------------------------------------------------------
 
 #[test]
 fn audit_records_carry_the_invocation() {

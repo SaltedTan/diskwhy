@@ -460,28 +460,24 @@ pub fn watch(
         })
         .map(|d| Path::new(&d.path))
         .collect();
+    let below_recorded = |path: &&str| {
+        Path::new(path)
+            .ancestors()
+            .skip(1)
+            .any(|ancestor| recorded.contains(ancestor))
+    };
     let mut omitted: Vec<&str> = recorded
         .iter()
         .flat_map(|path| path.ancestors())
         .filter_map(|ancestor| all_unreadable.get(ancestor).copied())
-        .chain(changed_coverage.iter().copied().filter(|failed| {
-            Path::new(failed)
-                .ancestors()
-                .skip(1)
-                .any(|ancestor| recorded.contains(ancestor))
-        }))
+        .chain(changed_coverage.iter().copied().filter(below_recorded))
         .collect();
     omitted.sort_unstable();
     omitted.dedup();
     let mut omitted_mounts: Vec<&str> = changed_mounts
         .iter()
         .copied()
-        .filter(|mount| {
-            Path::new(mount)
-                .ancestors()
-                .skip(1)
-                .any(|ancestor| recorded.contains(ancestor))
-        })
+        .filter(below_recorded)
         .collect();
     omitted_mounts.sort_unstable();
     omitted_mounts.dedup();
@@ -642,7 +638,6 @@ pub fn deepest(dirs: Vec<Change>) -> Vec<Change> {
         if let Some(&p) = parent {
             let outer = dirs[p].change;
             if c.change.signum() == outer.signum()
-                && c.change != 0
                 && c.change.unsigned_abs() as u128 * 2 > outer.unsigned_abs() as u128
             {
                 dropped[p] = true;
