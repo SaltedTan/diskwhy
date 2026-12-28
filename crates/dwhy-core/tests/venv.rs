@@ -466,6 +466,27 @@ fn tox_and_nox_envs_are_recreated_without_running_tests() {
 }
 
 #[test]
+fn only_complete_toml_tables_support_rebuilding_a_venv() {
+    let (_t, root) = tmp();
+    let env = venv(&root, ".venv", UV_CFG, &[], 2);
+    for manifest in [
+        "[tool.demo]\nexample = \"\"\"\n[project]\n[tool.poetry]\n\"\"\"\n",
+        "[project]\nname = ",
+        "project = 'example'\n",
+        &format!("[project]\nname = \"app\"\n#{}\n", "x".repeat(256 << 10)),
+    ] {
+        fs::write(root.join("pyproject.toml"), manifest).unwrap();
+        let found = findings(&root);
+        assert_eq!(paths(&found), [s(&env)]);
+        assert_eq!(found[0].tier, Tier::Review);
+        assert_eq!(
+            how(&found[0]),
+            format!("uv pip freeze --python {}", s(&env))
+        );
+    }
+}
+
+#[test]
 fn uv_sync_needs_a_project_table() {
     let (_t, root) = tmp();
     // Poetry 1 metadata only: uv sync would fail with no [project] table.

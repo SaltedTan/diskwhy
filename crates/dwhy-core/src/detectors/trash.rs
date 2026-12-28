@@ -228,6 +228,10 @@ fn deletion_dates(info: &Path) -> Vec<i64> {
     let Ok(rd) = std::fs::read_dir(info) else {
         return Vec::new();
     };
+    let format = time::format_description::parse_borrowed::<2>(
+        "[year]-[month]-[day]T[hour]:[minute]:[second]",
+    )
+    .expect("valid freedesktop trash date format");
     let mut out = Vec::new();
     for e in rd.flatten() {
         let p = e.path();
@@ -240,38 +244,18 @@ fn deletion_dates(info: &Path) -> Vec<i64> {
         if !md.is_file() {
             continue;
         }
-        let date = read_head(&p, MAX_INFO).and_then(|b| {
-            String::from_utf8_lossy(&b)
-                .lines()
-                .find_map(|l| l.trim().strip_prefix("DeletionDate=").map(str::to_string))
-                .and_then(|d| parse_date(d.trim()))
-        });
+        let date = read_head(&p, MAX_INFO + 1)
+            .filter(|b| b.len() <= MAX_INFO)
+            .and_then(|b| {
+                let text = String::from_utf8_lossy(&b);
+                let date = text.lines().find_map(|l| l.strip_prefix("DeletionDate="))?;
+                if date.len() != "YYYY-MM-DDThh:mm:ss".len() {
+                    return None;
+                }
+                time::PrimitiveDateTime::parse(date, &format).ok()
+            })
+            .map(|d| d.assume_utc().unix_timestamp());
         out.push(date.unwrap_or(md.mtime()));
     }
     out
-}
-
-/// `YYYY-MM-DDThh:mm:ss`, read as UTC.
-fn parse_date(s: &str) -> Option<i64> {
-    let (d, t) = s.split_once('T')?;
-    let mut dp = d.splitn(3, '-').map(|p| p.parse::<i64>().ok());
-    let (y, mo, da) = (dp.next()??, dp.next()??, dp.next()??);
-    let t = t.get(..8).unwrap_or(t);
-    let mut tp = t.splitn(3, ':').map(|p| p.parse::<i64>().ok());
-    let (h, mi, se) = (tp.next()??, tp.next()??, tp.next()??);
-    let month = time::Month::try_from(u8::try_from(mo).ok()?).ok()?;
-    let date =
-        time::Date::from_calendar_date(i32::try_from(y).ok()?, month, u8::try_from(da).ok()?)
-            .ok()?;
-    let time = time::Time::from_hms(
-        u8::try_from(h).ok()?,
-        u8::try_from(mi).ok()?,
-        u8::try_from(se).ok()?,
-    )
-    .ok()?;
-    Some(
-        time::PrimitiveDateTime::new(date, time)
-            .assume_utc()
-            .unix_timestamp(),
-    )
 }

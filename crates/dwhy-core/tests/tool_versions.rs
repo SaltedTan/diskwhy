@@ -373,6 +373,26 @@ fn uv_pythons_venvs_pins_and_shims() {
 }
 
 #[test]
+fn relative_uv_default_shim_protects_its_interpreter() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let root = uv_root(home);
+    let old = "cpython-3.10.1-linux-x86_64-gnu";
+    install(&root.join(old));
+    install(&root.join("cpython-3.12.1-linux-x86_64-gnu"));
+    file(&root.join(old).join("bin/python3"), 8);
+    let bin = home.join(".local/bin");
+    fs::create_dir_all(&bin).unwrap();
+    assert_eq!(paths(&detect(home)), [s(&root.join(old))]);
+    symlink(
+        format!("../share/uv/python/{old}/bin/python3"),
+        bin.join("python3"),
+    )
+    .unwrap();
+    assert!(detect(home).is_empty());
+}
+
+#[test]
 fn uv_default_shim_keeps_its_python() {
     let home = tempfile::tempdir().unwrap();
     let home = home.path();
@@ -652,13 +672,24 @@ fn fnm_with_an_unknown_lts_codename_reports_nothing() {
     assert_eq!(paths(&detect(home)), Vec::<String>::new());
 }
 
+fn go_install(dir: &Path) {
+    file(&dir.join("bin/go"), 2 * MB);
+    text(
+        &dir.join("VERSION"),
+        &format!(
+            "{}\ntime 2024-01-01T00:00:00Z\n",
+            dir.file_name().unwrap().to_str().unwrap()
+        ),
+    );
+}
+
 #[test]
 fn go_sdks() {
     let home = tempfile::tempdir().unwrap();
     let home = home.path();
     let sdk = home.join("sdk");
     for n in ["go1.20.14", "go1.21.5", "go1.22.0", "go1.23.4"] {
-        install(&sdk.join(n));
+        go_install(&sdk.join(n));
     }
     install(&sdk.join("android"));
     let go = s(&sdk.join("go1.21.5/bin/go"));
@@ -675,14 +706,42 @@ fn go_sdks() {
 }
 
 #[test]
+fn go_sdk_detection_ignores_lookalikes_before_choosing_the_newest() {
+    let home = tempfile::tempdir().unwrap();
+    let sdk = home.path().join("sdk");
+    for name in [
+        "go1.20",
+        "go1.21.1",
+        "go1.20 archive",
+        "go1.21 archive",
+        "go1.22rc1",
+        "go1.22rc2",
+        "go1.23rc1",
+    ] {
+        go_install(&sdk.join(name));
+    }
+    // Neither an exact release name nor a higher version makes a directory an SDK.
+    install(&sdk.join("go1.19.1"));
+    install(&sdk.join("go1.26.1"));
+    go_install(&sdk.join("go1.18"));
+    text(&sdk.join("go1.18/VERSION"), "go1.17\n");
+    file(&sdk.join("go1.17/my.data"), 2 * MB);
+    text(&sdk.join("go1.17/VERSION"), "go1.17\n");
+    symlink(sdk.join("go1.20/bin"), sdk.join("go1.17/bin")).unwrap();
+    assert_eq!(
+        paths(&detect(home.path())),
+        [s(&sdk.join("go1.20")), s(&sdk.join("go1.22rc1"))]
+    );
+}
+
+#[test]
 fn go_on_path_through_a_symlink_keeps_its_sdk() {
     let home = tempfile::tempdir().unwrap();
     let home = home.path();
     let sdk = home.join("sdk");
     for n in ["go1.20.14", "go1.21.5", "go1.22.0"] {
-        install(&sdk.join(n));
+        go_install(&sdk.join(n));
     }
-    file(&sdk.join("go1.21.5/bin/go"), 10);
     fs::create_dir_all(home.join("bin")).unwrap();
     symlink(sdk.join("go1.21.5/bin/go"), home.join("bin/go")).unwrap();
     let found = detect_with(home, home, &[], &[("go", &s(&home.join("bin/go")))]);
@@ -774,8 +833,8 @@ fn shell_quotes_paths() {
     let home = tempfile::tempdir().unwrap();
     let home = home.path().join("it's home");
     let sdk = home.join("sdk");
-    install(&sdk.join("go1.20.1"));
-    install(&sdk.join("go1.21.1"));
+    go_install(&sdk.join("go1.20.1"));
+    go_install(&sdk.join("go1.21.1"));
     let found = detect(&home);
     assert_eq!(paths(&found), [s(&sdk.join("go1.20.1"))]);
     assert_eq!(
@@ -792,8 +851,8 @@ fn run_with_via_the_registry() {
     let home = tempfile::tempdir().unwrap();
     let home = home.path();
     let sdk = home.join("sdk");
-    install(&sdk.join("go1.20.1"));
-    install(&sdk.join("go1.21.1"));
+    go_install(&sdk.join("go1.20.1"));
+    go_install(&sdk.join("go1.21.1"));
     let tree = scan_tree(home);
     let only = vec!["tool-versions".to_string()];
     let (_, runs) = detect::run_with(&tree, &ctx(home, &[]), &registry(), Some(&only));
@@ -1223,8 +1282,8 @@ fn context_roots_hold_every_reported_version() {
                 .join("installation"),
         );
     }
-    install(&home.join("sdk/go1.20.1"));
-    install(&home.join("sdk/go1.21.1"));
+    go_install(&home.join("sdk/go1.20.1"));
+    go_install(&home.join("sdk/go1.21.1"));
     let vscode = home.join(".vscode-server");
     for c in [C1, C2] {
         install(&vscode.join(format!("cli/servers/Stable-{c}")));

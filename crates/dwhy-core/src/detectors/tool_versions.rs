@@ -474,6 +474,7 @@ impl ToolVersions {
         let Ok(rd) = std::fs::read_dir(&bin) else {
             return Vec::new();
         };
+        let root = crate::guard::normalize(root);
         let mut out = Vec::new();
         for e in rd.flatten() {
             if !e.file_name().to_string_lossy().starts_with("python") {
@@ -482,7 +483,10 @@ impl ToolVersions {
             let Ok(target) = std::fs::read_link(e.path()) else {
                 continue;
             };
-            if let Ok(rest) = target.strip_prefix(root)
+            // Relative link targets are relative to the shim's directory.
+            // Resolve '..' without following the link or running Python.
+            let target = crate::guard::normalize(&bin.join(target));
+            if let Ok(rest) = target.strip_prefix(&root)
                 && let Some(first) = rest.components().next()
             {
                 out.push((
@@ -676,10 +680,14 @@ impl ToolVersions {
             return;
         };
         let installs = installs_in(tree, &root, |name| {
-            let v = name.strip_prefix("go")?;
-            v.starts_with(|c: char| c.is_ascii_digit())
-                .then(|| version_group(v))
-                .flatten()
+            let group = go_release(name)?;
+            let dir = root.join(name);
+            // A backup named like a release must neither be removable nor
+            // displace the newest real SDK. VERSION can also list a build time.
+            (read_text(&dir.join("VERSION"))?.lines().next() == Some(name)
+                && is_scanned_dir(tree, &dir.join("bin"))
+                && std::fs::symlink_metadata(dir.join("bin/go")).is_ok_and(|m| m.is_file()))
+            .then_some(group)
         });
         let mut keep = newest(&installs);
         let go_on_path = ctx
@@ -927,6 +935,30 @@ impl ToolVersions {
 /// Where `golang.org/dl` downloads Go SDKs.
 fn go_sdk_dir(ctx: &DetectContext) -> Option<PathBuf> {
     ctx.home.as_ref().map(|h| h.join("sdk"))
+}
+
+/// Starting with Go 1.21, the first stable release includes a .0 patch.
+/// Keep the existing separate newest-version groups for prerelease suffixes.
+fn go_release(name: &str) -> Option<(String, Vec<u64>)> {
+    let number = |s: &str| s.parse::<u64>().ok().filter(|n| n.to_string() == s);
+    let version = name.strip_prefix("go1.")?;
+    let (minor, suffix) = version.split_at(
+        version
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(version.len()),
+    );
+    let minor = number(minor)?;
+    if let Some(patch) = suffix.strip_prefix('.') {
+        number(patch).filter(|&n| n != 0 || minor >= 21)?;
+    } else if let Some(pre) = suffix
+        .strip_prefix("rc")
+        .or_else(|| suffix.strip_prefix("beta"))
+    {
+        number(pre).filter(|&n| n != 0)?;
+    } else if !suffix.is_empty() || minor >= 21 {
+        return None;
+    }
+    version_group(name)
 }
 
 const PINS_NOTE: &str =
