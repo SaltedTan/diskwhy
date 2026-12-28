@@ -4,7 +4,8 @@
 //! For a filesystem finding:
 //!
 //! - `ownership`: a user cleanup target or its contents belong to another
-//!   uid, or ownership cannot be established.
+//!   uid, ownership cannot be established, or a mount lies below the target
+//!   (for direct removal, at the target too).
 //! - `in-use-cwd`: a process has its working directory inside it.
 //! - `in-use-open`: a process has a file inside it open, mapped, or as its
 //!   executable. For snap-specific checks, see the Snap revisions decision
@@ -454,7 +455,8 @@ pub fn check(findings: &mut [Finding], tree: &ScanTree, ctx: &DetectContext, pro
 }
 
 /// System managers operate on their own stores. User commands (including
-/// Cargo and Git) get the same ownership check as direct path removals.
+/// Cargo and Git) get the same ownership check as direct path removals,
+/// except that their target may itself be a mount point.
 pub(crate) fn ownership_block<'a>(
     f: &Finding,
     inode: (u64, u64),
@@ -471,7 +473,13 @@ pub(crate) fn ownership_block<'a>(
     }
     mounts()
         .and_then(|table| {
-            crate::remove::check_ownership(Path::new(&f.path), inode, table, crate::system::euid())
+            crate::remove::check_ownership(
+                Path::new(&f.path),
+                inode,
+                table,
+                crate::system::euid(),
+                f.action.kind == ActionKind::Command,
+            )
         })
         .err()
         .map(|detail| GuardResult {
@@ -1446,4 +1454,41 @@ fn container_mount(volume: &str, ctx: &DetectContext) -> GuardResult {
 
 fn commits(n: usize) -> String {
     format!("{n} commit{}", if n == 1 { "" } else { "s" })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_native_commands_accept_a_mounted_root_and_none_accept_nested_mounts() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap().join("cache");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let st = plan::stat_nofollow(&root).unwrap();
+        let blocked = |kind: &str, mounted: &[&Path]| {
+            let f: Finding = serde_json::from_value(serde_json::json!({
+                "id": "f", "detector": "user-cache", "path": root, "bytes": 1,
+                "tier": "regenerable", "reason": "", "guards": [],
+                "action": { "kind": kind, "text": "", "argv": ["true"] },
+                "recovery": { "cost": "", "how": null },
+            }))
+            .unwrap();
+            let table = MountTable::parse(
+                &mounted
+                    .iter()
+                    .map(|p| format!("36 35 98:0 / {} rw - ext4 /dev/sdb1 rw\n", p.display()))
+                    .collect::<String>(),
+            );
+            ownership_block(&f, (st.st_dev, st.st_ino), || Ok(&table)).is_some()
+        };
+        let nested = root.join("sub");
+        assert!(!blocked("command", &[&root]));
+        assert!(blocked("remove_path", &[&root]));
+        for kind in ["command", "remove_path"] {
+            assert!(!blocked(kind, &[]), "{kind}");
+            assert!(blocked(kind, &[&nested]), "{kind}");
+            assert!(blocked(kind, &[&root, &nested]), "{kind}");
+        }
+    }
 }

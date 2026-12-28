@@ -1100,6 +1100,49 @@ fn ownership_preflight_blocks_both_forms_of_user_cleanup_when_a_mount_appears() 
 }
 
 #[test]
+fn a_mounted_root_runs_native_cleanup_but_not_direct_removal() {
+    let (_t, b) = base();
+    let mut found = fixture(&b);
+    for f in &mut found {
+        f.tier = Tier::Regenerable;
+    }
+    let ran = |name: &str| b.join(format!("ran-{name}"));
+    for (f, name) in found[1..].iter_mut().zip(["target", "scratch"]) {
+        f.action = Action {
+            kind: ActionKind::Command,
+            text: "mark dispatch".into(),
+            argv: Some(vec!["touch".into(), ran(name).to_str().unwrap().into()]),
+        };
+    }
+    let plan = make_plan(&b, found.clone());
+    let mut checks = evaluate(&b, &plan, found, &Policy::default());
+    assert_eq!(checks.len(), 3);
+    assert!(checks.iter().all(Check::ready));
+    let table = MountTable::parse(
+        &["cache", "target", "scratch", "scratch/file"]
+            .map(|p| {
+                format!(
+                    "36 35 98:0 / {} rw - ext4 /dev/sdb1 rw\n",
+                    b.join(p).display()
+                )
+            })
+            .concat(),
+    );
+    let mut audit = Audit::open(&b.join("audit.jsonl")).unwrap();
+    apply::execute(&plan, &mut checks, &mut audit, &table, &env(), &mut |_| {});
+    let outcome = |d: &str| {
+        let c = checks.iter().find(|c| c.item.detector == d).unwrap();
+        (c.item.outcome, c.dispatched)
+    };
+    assert_eq!(outcome("cargo-target"), (ApplyOutcome::Removed, true));
+    assert_eq!(outcome("user-cache"), (ApplyOutcome::Skipped, false));
+    assert_eq!(outcome("stale-tree"), (ApplyOutcome::Skipped, false));
+    assert!(ran("target").exists());
+    assert!(!ran("scratch").exists());
+    assert!(b.join("cache/file").exists());
+}
+
+#[test]
 fn git_cleanup_ignores_inherited_repository_selection() {
     const MARKER: &str = "DWHY_TEST_INHERIT_GIT_ENV";
     if std::env::var_os(MARKER).is_none() {

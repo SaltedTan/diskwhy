@@ -49,7 +49,7 @@ pub fn remove_tree(
     expect: Option<(u64, u64)>,
     mounts: &MountTable,
 ) -> Result<Removed, String> {
-    let (parent, name, st) = checked_root(path, expect, mounts, crate::system::euid())?;
+    let (parent, name, st) = checked_root(path, expect, mounts, crate::system::euid(), false)?;
     let mut done = Removed::default();
     match FileType::from_raw_mode(st.st_mode) {
         FileType::Symlink => {
@@ -81,15 +81,16 @@ fn checked_root<'a>(
     expect: Option<(u64, u64)>,
     mounts: &MountTable,
     uid: u32,
+    allow_mounted_root: bool,
 ) -> Result<(OwnedFd, &'a OsStr, Stat), String> {
     let names = components(path)?;
     if let Some(m) = mounts
         .mounts
         .iter()
-        .find(|m| m.mount_point.starts_with(path))
+        .find(|m| m.mount_point.starts_with(path) && !(allow_mounted_root && m.mount_point == path))
     {
         return Err(format!(
-            "{} is a mount point inside it; refusing to cross a filesystem boundary",
+            "{} is a mount point at or below the cleanup root; refusing to cross a filesystem boundary",
             m.mount_point.display()
         ));
     }
@@ -121,13 +122,16 @@ fn require_owner(st: &Stat, path: &Path, uid: u32) -> Result<(), String> {
 
 /// Read-only preflight for both native commands and path removals. Unlike
 /// removal, inspection must never change permissions to gain access.
+/// `allow_mounted_root` accepts a mount exactly at `path`, for native
+/// commands; a mount below it is always refused.
 pub(crate) fn check_ownership(
     path: &Path,
     expect: (u64, u64),
     mounts: &MountTable,
     uid: u32,
+    allow_mounted_root: bool,
 ) -> Result<(), String> {
-    let (parent, name, st) = checked_root(path, Some(expect), mounts, uid)?;
+    let (parent, name, st) = checked_root(path, Some(expect), mounts, uid, allow_mounted_root)?;
     match FileType::from_raw_mode(st.st_mode) {
         FileType::Symlink => Err(format!("{} is a symlink", path.display())),
         FileType::Directory => check_contents(&parent, name, &st, path, uid),
@@ -467,15 +471,36 @@ mod tests {
         let id = (st.st_dev, st.st_ino);
         let mounts = MountTable::default();
         let foreign = st.st_uid.wrapping_add(1);
-        let err = check_ownership(&root, id, &mounts, foreign).unwrap_err();
+        let err = check_ownership(&root, id, &mounts, foreign, false).unwrap_err();
         assert!(err.contains("belongs to uid"), "{err}");
         // Inject a different expected owner for just the directory entries.
         let (parent, name) = open_parent(&root, &components(&root).unwrap()).unwrap();
         let err = check_contents(&parent, name, &st, &root, foreign).unwrap_err();
         assert!(err.contains("nested belongs to uid"), "{err}");
         std::os::unix::fs::symlink("/", root.join("link")).unwrap();
-        check_ownership(&root, id, &mounts, st.st_uid).unwrap();
+        check_ownership(&root, id, &mounts, st.st_uid, false).unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), "keep");
+    }
+
+    #[test]
+    fn a_mounted_root_still_needs_its_identity_and_ownership_checked() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap().join("target");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("file"), "keep").unwrap();
+        let st = rustix::fs::lstat(&root).unwrap();
+        let id = (st.st_dev, st.st_ino);
+        let mounts = MountTable::parse(&format!(
+            "36 35 98:0 / {} rw - ext4 /dev/sdb1 rw\n",
+            root.display()
+        ));
+        check_ownership(&root, id, &mounts, st.st_uid, true).unwrap();
+        let foreign = st.st_uid.wrapping_add(1);
+        let err = check_ownership(&root, id, &mounts, foreign, true).unwrap_err();
+        assert!(err.contains("belongs to uid"), "{err}");
+        let other = (id.0, id.1.wrapping_add(1));
+        let err = check_ownership(&root, other, &mounts, st.st_uid, true).unwrap_err();
+        assert!(err.contains("not the inode"), "{err}");
     }
 
     #[test]
