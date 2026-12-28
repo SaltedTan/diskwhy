@@ -297,7 +297,9 @@ pub struct DetectorRun {
     /// Findings it reported before the nesting rule was applied.
     pub findings: u64,
     pub elapsed_ms: u64,
-    /// Set when the detector ran but failed (e.g. the Docker daemon did not answer).
+    /// Set when the detector ran but failed (e.g. the Docker daemon did not
+    /// answer) or covered only part of the scan (e.g. git could not list one
+    /// repository's worktrees); `findings` then counts what it did find.
     #[serde(default)]
     pub error: Option<String>,
 }
@@ -424,7 +426,9 @@ pub enum SkipReason {
     OtherFilesystem,
     /// A virtual filesystem (proc, sysfs, ...); never entered.
     Virtual,
-    /// A bind mount of the same filesystem; never entered, to avoid double counting.
+    /// A bind mount (directory or file) of the same filesystem; never entered
+    /// or counted, to avoid double counting. A scan root at or below one is
+    /// still scanned.
     BindMount,
     /// A btrfs subvolume, not mounted on its own, that is a snapshot or
     /// read-only; never entered, even when crossing filesystems. A snapshot
@@ -1040,7 +1044,8 @@ pub struct AuditReport {
     pub total: u64,
     /// Records left out by `--limit` (the oldest ones).
     pub omitted: u64,
-    /// Lines that are not an audit record (cut short or edited); skipped.
+    /// Lines that are not a `diskwhy/v1` audit record (cut short, edited or
+    /// with another `schema`); skipped.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub malformed_lines: u64,
     /// The newest records, newest first (the reverse of file order).

@@ -1,6 +1,7 @@
 //! Cancelling the read-only child processes a scan or a plan build runs
 //! (git, `docker exec … psql`), so that a caller which abandons its worker
-//! thread (the TUI, when the person quits mid-scan) leaves no child behind.
+//! thread (the TUI, when the person quits mid-scan) or whose request is
+//! cancelled (the MCP server) leaves no child behind.
 //!
 //! [`Cancel::cancel`] kills every child still running under the token and
 //! stops new ones from starting. It never waits for them, so quitting stays

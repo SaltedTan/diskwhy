@@ -160,8 +160,9 @@ impl std::error::Error for ScanError {}
 
 /// Makes each root absolute without following a symlink in its last
 /// component, and drops roots already covered by another root. A root in a
-/// btrfs snapshot or read-only subvolume below another root is kept: the
-/// walk of the outer root skips that subvolume.
+/// btrfs snapshot or read-only subvolume below another root, or at or below
+/// a same-device bind mount there, is kept: the walk of the outer root skips
+/// those.
 pub fn prepare_roots(paths: &[PathBuf], one_filesystem: bool) -> Result<Vec<PathBuf>, ScanError> {
     prepare_roots_with(
         paths,

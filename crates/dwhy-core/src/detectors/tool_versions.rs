@@ -9,7 +9,8 @@
 //!   `~/.pyenv`)
 //! - nvm (`$NVM_DIR`, default `~/.nvm`) and fnm (`$FNM_DIR`, default
 //!   `~/.local/share/fnm`) Node versions
-//! - Go SDKs from `golang.org/dl` (`~/sdk/go*`)
+//! - Go SDKs from `golang.org/dl` (`~/sdk/go<version>`, only when the name is
+//!   a Go release, its `VERSION` file says the same and it holds `bin/go`)
 //! - VS Code Server versions (`~/.vscode-server`, `~/.vscode-server-insiders`,
 //!   or `$VSCODE_AGENT_FOLDER`)
 //! - self-updating agent CLIs: Claude Code (`~/.local/share/claude/versions`),

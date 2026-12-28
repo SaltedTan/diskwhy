@@ -190,7 +190,7 @@ Both `dwhy` and `dwhy tui` open the current directory by default. Supply paths a
 
 ### MCP server (`dwhy-mcp`)
 
-`dwhy-mcp` serves six tools over stdio for MCP clients without a shell: `scan`, `explain`, `diff`, `watch`, `plan` and `apply`. They run the same engine code as the CLI commands and return the same `diskwhy/v1` JSON; a failure returns a `diskwhy/v1` error object (`kind`, `message`, `hint`, `exit_code`) with `isError` set. If a requested snapshot cannot be saved, the error response includes the scan report followed by the error object. `scan` returns the compact `--summary` report unless asked for `summary: false`. Register it with your client, for example:
+`dwhy-mcp` serves six tools over stdio for MCP clients without a shell: `scan`, `explain`, `diff`, `watch`, `plan` and `apply`. They run the same engine code as the CLI commands and return the same `diskwhy/v1` JSON; a failure returns a `diskwhy/v1` error object (`kind`, `message`, `hint`, `exit_code`) with `isError` set. If a requested snapshot cannot be saved, the error response includes the `scan` or `diff` report followed by the error object. `scan` returns the compact `--summary` report unless asked for `summary: false`. Register it with your client, for example:
 
 ```json
 { "mcpServers": { "diskwhy": { "command": "dwhy-mcp", "args": ["--max-tier", "regenerable"] } } }
