@@ -27,7 +27,7 @@ A plain `du` browser (`gdu`, `ncdu`) shows what is big right now, not what is gr
 
 - **Growth, not just size.** `scan --snapshot` saves a compact gzip-compressed JSON snapshot (~30 KB for a home directory) under `~/.local/state/diskwhy/snapshots/`. `diff` ranks what grew in bytes/day, `watch` measures live bytes/minute with no history, and the read-only `postgres-wal` probe diagnoses runaway WAL archiving.
 - **Honest accounting.** Parallel single-filesystem walks never follow symlinks, count each hardlinked inode once (deterministically at its lexicographically smallest path), subtract bytes kept alive by outside hardlinks from a finding's reclaimable size, list unreadable directories explicitly, and report **unaccounted space** (`df` used − scanned) with likely locations and a `sudo` rerun command.
-- **Safety checks on real state.** Before removing anything, `plan` and `apply` check for live processes using the target. They also check git repositories (uncommitted/untracked files, commits on no remote, linked worktrees, submodules, bare/separate git dirs — always with `--no-optional-locks` and no repo hooks/filters), running container mounts, age gates, and path/inode identity fingerprints. See the [guard decisions](docs/DESIGN.md#decisions-taken).
+- **Safety checks on real state.** Before removing anything, `plan` and `apply` check for live processes using the target. User cleanup targets and every entry inside must belong to the effective user, even when running as root. They also check git repositories (uncommitted/untracked files, commits on no remote, linked worktrees, submodules, bare/separate git dirs — always with `--no-optional-locks` and no repo hooks/filters), running container mounts, age gates, and path/inode identity fingerprints. See the [guard decisions](docs/DESIGN.md#decisions-taken).
 - **Tool-native removal and recovery cost.** Uses `cargo clean`, `git worktree remove` (never `--force`), `docker builder prune --filter until=168h`, `go clean -cache`, `uv cache clean`, `rustup toolchain uninstall`, etc., and states what each item costs to restore.
 - **Bounded agent policy.** Every finding has a risk tier (`regenerable`, `rebuildable`, `review`, `blocked`). `dwhy apply` defaults to `--max-tier regenerable`, requires explicit per-item `--confirm <id>` for `review` items, never applies `blocked` items, re-scans and re-verifies fingerprints right before acting, and appends every executed action, with how apply was invoked, to `~/.local/state/diskwhy/audit.jsonl` (`$XDG_STATE_HOME` if set; `--dry-run` writes nothing; `dwhy audit` reads it). A root-owned `/etc/diskwhy/policy.toml` can cap the tier and how review items are confirmed for the whole machine.
 
@@ -41,15 +41,21 @@ Download the archive for your architecture (`x86_64-unknown-linux-musl` or `aarc
 
 ```sh
 # Example for x86_64 Linux (replace VERSION with the release tag)
-VERSION=v0.2.0
-curl -LO "https://github.com/SaltedTan/diskwhy/releases/download/${VERSION}/dwhy-${VERSION}-x86_64-unknown-linux-musl.tar.gz"
-curl -LO "https://github.com/SaltedTan/diskwhy/releases/download/${VERSION}/SHA256SUMS"
-sha256sum --ignore-missing -c SHA256SUMS
-tar -xzf "dwhy-${VERSION}-x86_64-unknown-linux-musl.tar.gz"
-install -Dm 0755 "dwhy-${VERSION}-x86_64-unknown-linux-musl/dwhy" ~/.local/bin/dwhy
-# Optional: stdio MCP server for non-shell agent clients
-install -Dm 0755 "dwhy-${VERSION}-x86_64-unknown-linux-musl/dwhy-mcp" ~/.local/bin/dwhy-mcp
-# Optional: copy skills/diskwhy/ into your AI agent's skills directory
+(
+  set -e
+  VERSION=v0.2.0
+  root="dwhy-$VERSION-x86_64-unknown-linux-musl"
+  archive="$root.tar.gz"
+  release="https://github.com/SaltedTan/diskwhy/releases/download/$VERSION"
+  curl -fL -o "$archive" "$release/$archive"
+  curl -fL -o SHA256SUMS "$release/SHA256SUMS"
+  awk -v file="$archive" '$2 == file { print $1 "  " file }' SHA256SUMS | sha256sum -c -
+  tar -xzf "$archive"
+  install -Dm 0755 "$root/dwhy" ~/.local/bin/dwhy
+  # Optional MCP server
+  install -Dm 0755 "$root/dwhy-mcp" ~/.local/bin/dwhy-mcp
+  # Optionally copy "$root/skills/diskwhy/" into your agent's skills directory
+)
 ```
 
 ### Cargo (`cargo install`)
@@ -145,18 +151,18 @@ Both `dwhy` and `dwhy tui` open the current directory by default. Supply paths a
 
 ### Scanning, detectors and probes
 
-- `scan` walks in parallel, never follows symlinks, stays on one filesystem unless `--cross-filesystems` is given (on btrfs, `-x` enters unmounted writable nested subvolumes while skipping snapshot and read-only subvolumes), and counts each hardlinked inode once. Sizes are allocated bytes (`st_blocks * 512`), which is what deleting frees; apparent sizes are reported too.
+- `scan` walks in parallel, never follows symlinks, stays on one filesystem unless `--cross-filesystems` is given (on btrfs, `-x` enters unmounted writable nested subvolumes while skipping snapshot and read-only subvolumes), and counts each hardlinked inode once. Sizes are allocated bytes (`st_blocks * 512`). Blocks shared through other hardlinks can stay allocated after deletion. Findings account for those links, and the scan also reports apparent sizes.
 - Unreadable directories are listed explicitly. When a scan root is the mount point of a whole filesystem (not a subdirectory bind mount or non-top-level btrfs subvolume), the report includes `df` figures and **unaccounted** space (`df` used − scanned), with likely locations and a `sudo` rerun command when the gap is large.
 - Built-in detectors:
   - `cargo-target` (`rebuildable`) — Rust `target/` directories next to `Cargo.toml`, removed with `cargo clean`.
-  - `node-modules` (`rebuildable`) — outermost `node_modules` next to `package.json` with a lockfile (`npm ci`, `pnpm install`, `yarn install`, `bun install` recovery).
+  - `node-modules` (`rebuildable`) — outermost `node_modules` next to `package.json` with a lockfile (`npm ci`, `pnpm install`, `yarn install`, `bun install` recovery). A parent lockfile requires confirmed workspace membership. Simple literal paths, whole-component `*`, a single `**` and exclusions are supported. Ambiguous patterns and complex pnpm YAML are skipped.
   - `venv` (`rebuildable` with project files, `review` without) — Python virtualenvs holding `pyvenv.cfg`.
-  - `user-cache` (`regenerable`; `blocked` if written in the last 24h) — pip, uv, npm/npx, pnpm, yarn, Go, Cargo, Playwright, and Hugging Face caches.
+  - `user-cache` — pip, uv, npm, pnpm, yarn, Go, Cargo and Playwright caches are `regenerable`. npx installs and Hugging Face hub and Xet caches require `review`. Recent writes within 24h are `blocked`.
   - `git-worktree` (`review`; locked ones `blocked`) — linked worktrees untouched for 14 days (`git worktree remove`, never `--force`) and prunable missing worktrees (`git worktree prune`).
   - `stale-tree` (`review`) — directories untouched for 7 days in `~/scratch`, `~/tmp`, `~/.t3/scratch`, `~/.t3/scratch-*`, any directory containing a `.dwhy-scratch` file, or `[scratch] paths` from the [policy config](#policy-config) (which can also set the age).
   - `tool-versions` (`rebuildable`) — old rustup toolchains, uv/pyenv Pythons, nvm/fnm Node versions, `~/sdk` Go SDKs, VS Code Server versions, and old Claude Code, Codex and T3 runtime versions not active, pinned, in use by a running process, or newest.
   - `trash` (`review`; `blocked` if anything was trashed in the last 7 days) — home trash and mount-root `.Trash-<uid>`/`.Trash/<uid>`.
-  - `docker-image`, `docker-container`, `docker-volume` (`review`) and `docker-build-cache` (`regenerable` for cache unused ≥ 7 days) — queried via the Docker Engine API Unix socket.
+  - `docker-image`, `docker-container`, `docker-volume` (`review`) and `docker-build-cache` (`regenerable` for cache unused ≥ 7 days) — queried via the Docker Engine API Unix socket. A volume removal requires an explicit zero reference count, no attached containers and a valid creation time.
   - `journald` (`review`; root only, needs `journalctl`) — archived systemd journal files in `/var/log/journal` started 14+ days ago, vacuumed with `journalctl --directory /var/log/journal --vacuum-time=14d`. Each such file goes whole, entries from the last 14 days in it included; active journals and archived files started in the last 14 days stay.
   - `apt-cache` (`regenerable`; root only, needs `apt-get`) — downloaded packages in `/var/cache/apt/archives` (and `archives/partial`) and apt's binary package caches, removed with `apt-get clean` pinned to `/var/cache/apt`. Blocked while `apt` or `dpkg` holds the cache open; reports nothing if `archives/` or `archives/partial/` is a symlink or not a plain directory.
   - `snap-revisions` (`review`; root only, needs `snap`) — disabled (non-current) revisions of installed snaps as snapd lists them, one finding per `/var/lib/snapd/snaps/<name>_<rev>.snap`, removed with `snap remove --revision=<rev> <name>`. Counts the file only when that frees it: no other link, or its only other link is a snapd download cache entry over 30 days old, which snapd prunes at its next daily cache cleanup. Never the active revision, a snap's only revision, a disabled snap, or kernel and gadget snaps; nothing if snapd's list cannot be read.
@@ -183,7 +189,7 @@ Both `dwhy` and `dwhy tui` open the current directory by default. Supply paths a
 
 ### MCP server (`dwhy-mcp`)
 
-`dwhy-mcp` serves six tools over stdio for MCP clients without a shell: `scan`, `explain`, `diff`, `watch`, `plan` and `apply`. They run the same engine code as the CLI commands and return the same `diskwhy/v1` JSON; a failure returns a `diskwhy/v1` error object (`kind`, `message`, `hint`, `exit_code`) with `isError` set. `scan` returns the compact `--summary` report unless asked for `summary: false`. Register it with your client, for example:
+`dwhy-mcp` serves six tools over stdio for MCP clients without a shell: `scan`, `explain`, `diff`, `watch`, `plan` and `apply`. They run the same engine code as the CLI commands and return the same `diskwhy/v1` JSON; a failure returns a `diskwhy/v1` error object (`kind`, `message`, `hint`, `exit_code`) with `isError` set. If a requested snapshot cannot be saved, the error response includes the scan report followed by the error object. `scan` returns the compact `--summary` report unless asked for `summary: false`. Register it with your client, for example:
 
 ```json
 { "mcpServers": { "diskwhy": { "command": "dwhy-mcp", "args": ["--max-tier", "regenerable"] } } }
@@ -192,6 +198,7 @@ Both `dwhy` and `dwhy tui` open the current directory by default. Supply paths a
 - `--max-tier regenerable|rebuildable` (default `regenerable`) is the most `apply` removes. The `apply` tool takes a plan and `dry_run` only: no tier and no confirmations, so the model cannot raise the ceiling and `review` items are never removed through MCP. The policy config below can lower the ceiling further.
 - `--read-only` leaves `apply` out of the tool list and refuses calls to it.
 - `apply` re-scans, re-detects, re-runs guards and fingerprints like `dwhy apply --yes`, and records each removal in `audit.jsonl` with `yes: true`, `tty: false`.
+- Cancelling a queued apply prevents it from starting. A removal already dispatched finishes and is audited before another apply can start.
 - stdout carries only the protocol; warnings go to stderr.
 
 ### Policy config
