@@ -4,27 +4,24 @@
 //! systemd's journal-vacuum.c parses to decide what `journalctl
 //! --vacuum-time` removes.
 
+pub mod common;
+
+use common::system::{self, DAY, allocated, ctx, mtime, tool, write};
+use common::{base, scan_tree};
 use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use dwhy_core::apply::{self, Audit, Env, Policy};
-use dwhy_core::detect::{self, DetectContext, Detector, finding_id, rfc3339};
+use dwhy_core::apply::{self, Policy};
+use dwhy_core::detect::{DetectContext, Detector, finding_id, rfc3339};
 use dwhy_core::detectors::Journald;
 use dwhy_core::guard::{Proc, Processes};
-use dwhy_core::mounts::MountTable;
 use dwhy_core::plan::{self, Selection};
-use dwhy_core::report::{
-    ActionKind, ApplyOutcome, DetectorAvailability, DockerSocket, Finding, PlanScan, Tier,
-    ToolStatus,
-};
-use dwhy_core::scan::{self, Progress, ScanOptions};
-use dwhy_core::tree::ScanTree;
+use dwhy_core::report::{ActionKind, ApplyOutcome, Finding, PlanScan, Tier};
 
 const MID: &str = "70c2d3c15eb342d091269c9ee491d117";
 const SEQNUM_ID: &str = "4f3c1e2d5a6b7c8d9e0f1a2b3c4d5e6f";
-const DAY: u64 = 86_400;
 
 /// Head realtime, in microseconds, `days_ago` days ago.
 fn head_usec(days_ago: u64) -> u64 {
@@ -49,94 +46,11 @@ fn corrupt(prefix: &str, seq: u64, days_ago: u64) -> String {
     format!("{prefix}@{:016x}-{seq:016x}.journal~", head_usec(days_ago))
 }
 
-fn base() -> (tempfile::TempDir, PathBuf) {
-    let t = tempfile::tempdir().unwrap();
-    let p = fs::canonicalize(t.path()).unwrap();
-    (t, p)
-}
-
-fn scan_tree(root: &Path) -> ScanTree {
-    let roots = scan::prepare_roots(&[root.to_path_buf()], true).unwrap();
-    let opts = ScanOptions {
-        min_dir_bytes: 0,
-        threads: 2,
-        ..ScanOptions::default()
-    };
-    scan::scan(
-        &roots,
-        &opts,
-        &MountTable::read().unwrap(),
-        &Progress::default(),
-    )
-    .unwrap()
-    .tree
-}
-
-fn now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64
-}
-
-fn tool(name: &str, path: Option<&str>, off_path: Option<&str>) -> ToolStatus {
-    ToolStatus {
-        name: name.into(),
-        path: path.map(String::from),
-        off_path: off_path.map(String::from),
-        enables: vec![],
-    }
-}
-
-fn ctx(root: bool, tools: Vec<ToolStatus>) -> DetectContext {
-    DetectContext {
-        uid: if root { 0 } else { 1000 },
-        root,
-        home: None,
-        now: now(),
-        tools,
-        docker_socket: DockerSocket {
-            path: "/nonexistent".into(),
-            exists: false,
-            accessible: false,
-        },
-        docker: dwhy_core::docker::Source::none(),
-        cancel: Default::default(),
-        scratch_paths: Vec::new(),
-        scratch_stale_days: dwhy_core::detectors::SCRATCH_STALE_DAYS,
-    }
-}
-
 fn root_ctx() -> DetectContext {
     ctx(
         true,
         vec![tool("journalctl", Some("/usr/bin/journalctl"), None)],
     )
-}
-
-/// Writes `bytes` of data to `p`, last modified `days_ago` days ago.
-fn write(p: &Path, bytes: usize, days_ago: u64) {
-    fs::create_dir_all(p.parent().unwrap()).unwrap();
-    fs::write(p, vec![7u8; bytes]).unwrap();
-    set_age(p, days_ago);
-}
-
-fn set_age(p: &Path, days_ago: u64) {
-    let t = SystemTime::now() - Duration::from_secs(days_ago * DAY);
-    fs::File::options()
-        .write(true)
-        .open(p)
-        .unwrap()
-        .set_modified(t)
-        .unwrap();
-}
-
-fn allocated(p: &Path) -> u64 {
-    fs::symlink_metadata(p).unwrap().blocks() * 512
-}
-
-fn mtime(p: &Path) -> i64 {
-    fs::symlink_metadata(p).unwrap().mtime()
 }
 
 fn journal_root(b: &Path) -> PathBuf {
@@ -428,66 +342,7 @@ fn runs_only_as_root_with_journalctl() {
     write(&j.join(MID).join(archived("system", 1, 30)), 2 * MIB, 30);
     let tree = scan_tree(&b);
     let built: Vec<Box<dyn Detector>> = vec![Box::new(Journald::with_root(j))];
-    let journalctl = || vec![tool("journalctl", Some("/usr/bin/journalctl"), None)];
-    let run = |c: &DetectContext| {
-        let (found, runs) = detect::run_with(&tree, c, &built, None);
-        let r = runs.into_iter().find(|r| r.name == "journald").unwrap();
-        (found.len(), r)
-    };
-
-    let (n, r) = run(&ctx(false, journalctl()));
-    assert_eq!(
-        (n, r.ran, r.status),
-        (0, false, DetectorAvailability::Unavailable)
-    );
-    assert!(r.detail.contains("root"), "{}", r.detail);
-
-    let (n, r) = run(&ctx(true, vec![]));
-    assert_eq!(
-        (n, r.ran, r.status),
-        (0, false, DetectorAvailability::Unavailable)
-    );
-    assert!(r.detail.contains("journalctl"), "{}", r.detail);
-
-    let (n, r) = run(&ctx(true, journalctl()));
-    assert_eq!(
-        (n, r.ran, r.status),
-        (1, true, DetectorAvailability::Available)
-    );
-    assert_eq!(r.findings, 1);
-}
-
-#[test]
-fn registered_in_the_registry() {
-    assert!(
-        dwhy_core::detectors::registry()
-            .iter()
-            .any(|d| d.name() == "journald")
-    );
-}
-
-/// A fake `journalctl` that writes its arguments to `out`. Returns `None`
-/// when the temp dir cannot run programs (mounted noexec).
-fn fake_journalctl(dir: &Path, out: &Path) -> Option<PathBuf> {
-    let script = dir.join("journalctl");
-    fs::write(
-        &script,
-        format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", out.display()),
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-    // Another test thread may still hold the script open across a fork.
-    for _ in 0..50 {
-        match std::process::Command::new(&script).arg("warm-up").status() {
-            Ok(_) => return Some(script),
-            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return None,
-            Err(e) => panic!("{e}"),
-        }
-    }
-    panic!("the fake journalctl never stopped being busy");
+    system::assert_requires_root_and_tool(&tree, &built, "journald", "journalctl", 1);
 }
 
 #[test]
@@ -495,7 +350,7 @@ fn plan_and_apply_ignore_journald_holding_the_active_journal() {
     let (_t, b) = base();
     let (_bin, bin) = base();
     let out = bin.join("argv");
-    let Some(script) = fake_journalctl(&bin, &out) else {
+    let Some(script) = system::fake_tool("journalctl", &bin, &out) else {
         return;
     };
     let j = journal_root(&b);
@@ -613,22 +468,7 @@ fn plan_and_apply_ignore_journald_holding_the_active_journal() {
         checks[0].item.guards
     );
 
-    let (_s, state) = base();
-    let mut audit = Audit::open(&state.join("audit.jsonl")).unwrap();
-    let env = Env {
-        host: "host".into(),
-        uid: 0,
-        now: || "2026-11-24T00:00:00Z".to_string(),
-        invocation: None,
-    };
-    apply::execute(
-        &plan,
-        &mut checks,
-        &mut audit,
-        &MountTable::default(),
-        &env,
-        &mut |_| {},
-    );
+    system::execute(&plan, &mut checks);
     assert_eq!(
         checks[0].item.outcome,
         ApplyOutcome::Removed,

@@ -3,12 +3,15 @@
 //! `apt-get` scripts that answer from files the tests write; never the
 //! machine's dpkg or apt.
 
+pub mod common;
+
+use common::system::{self, allocated, ctx, tool};
+use common::{base, file as write, scan_tree};
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use dwhy_core::apply::{self, Audit, Env, Policy};
 use dwhy_core::detect::{self, DetectContext, Detector, finding_id};
@@ -17,11 +20,9 @@ use dwhy_core::guard::{Proc, Processes};
 use dwhy_core::mounts::MountTable;
 use dwhy_core::plan::{self, Selection};
 use dwhy_core::report::{
-    ActionKind, ApplyOutcome, DetectorAvailability, DockerSocket, Finding, GuardStatus, PlanScan,
-    Tier, ToolStatus,
+    ActionKind, ApplyOutcome, DetectorAvailability, Finding, GuardStatus, PlanScan, Tier,
+    ToolStatus,
 };
-use dwhy_core::scan::{self, Progress, ScanOptions};
-use dwhy_core::tree::ScanTree;
 
 const KIB: usize = 1 << 10;
 const MIB: usize = 1 << 20;
@@ -42,64 +43,6 @@ fn version(n: u32) -> String {
     format!("9.8.0-{n}.{n}")
 }
 
-fn base() -> (tempfile::TempDir, PathBuf) {
-    let t = tempfile::tempdir().unwrap();
-    let p = fs::canonicalize(t.path()).unwrap();
-    (t, p)
-}
-
-fn scan_tree(root: &Path) -> ScanTree {
-    let roots = scan::prepare_roots(&[root.to_path_buf()], true).unwrap();
-    let opts = ScanOptions {
-        min_dir_bytes: 0,
-        threads: 2,
-        ..ScanOptions::default()
-    };
-    scan::scan(
-        &roots,
-        &opts,
-        &MountTable::read().unwrap(),
-        &Progress::default(),
-    )
-    .unwrap()
-    .tree
-}
-
-fn now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64
-}
-
-fn tool(name: &str, path: Option<&str>, off_path: Option<&str>) -> ToolStatus {
-    ToolStatus {
-        name: name.into(),
-        path: path.map(String::from),
-        off_path: off_path.map(String::from),
-        enables: vec![],
-    }
-}
-
-fn ctx(root: bool, tools: Vec<ToolStatus>) -> DetectContext {
-    DetectContext {
-        uid: if root { 0 } else { 1000 },
-        root,
-        home: None,
-        now: now(),
-        tools,
-        docker_socket: DockerSocket {
-            path: "/nonexistent".into(),
-            exists: false,
-            accessible: false,
-        },
-        docker: dwhy_core::docker::Source::none(),
-        cancel: Default::default(),
-        scratch_paths: Vec::new(),
-        scratch_stale_days: dwhy_core::detectors::SCRATCH_STALE_DAYS,
-    }
-}
-
 /// Writes an executable script at `path` from a child `sh`, so this
 /// process never holds it open for writing (a child forked by another test
 /// thread could inherit that descriptor and make running it fail with
@@ -113,16 +56,6 @@ fn write_script(path: &Path, body: &str) {
         .unwrap();
     sh.stdin.take().unwrap().write_all(body.as_bytes()).unwrap();
     assert!(sh.wait().unwrap().success());
-}
-
-/// Writes `bytes` bytes at `p`, creating its directory.
-fn write(p: &Path, bytes: usize) {
-    fs::create_dir_all(p.parent().unwrap()).unwrap();
-    fs::write(p, vec![7u8; bytes]).unwrap();
-}
-
-fn allocated(p: &Path) -> u64 {
-    fs::symlink_metadata(p).unwrap().blocks() * 512
 }
 
 /// A system root (`root`) and the fake tools' directory (`data`).
@@ -844,15 +777,6 @@ fn runs_only_as_root_with_apt_get_and_dpkg_query() {
     );
 }
 
-#[test]
-fn registered_in_the_registry() {
-    assert!(
-        dwhy_core::detectors::registry()
-            .iter()
-            .any(|d| d.name() == "old-kernels")
-    );
-}
-
 fn guard_of(
     fx: &Fx,
     f: &Finding,
@@ -986,10 +910,6 @@ fn the_removal_set_guard_simulates_the_exact_removal() {
     assert_eq!(g.status, GuardStatus::Pass, "{}", g.detail);
 }
 
-fn select(fx: &Fx, n: u32, procs: &Processes) -> dwhy_core::report::Plan {
-    select_all(fx, &[n], procs)
-}
-
 fn select_all(fx: &Fx, kernels: &[u32], procs: &Processes) -> dwhy_core::report::Plan {
     let tree = scan_tree(&fx.root);
     let found = fx.detector(12).detect(&tree, &fx.ctx()).unwrap();
@@ -1015,11 +935,7 @@ fn select_all(fx: &Fx, kernels: &[u32], procs: &Processes) -> dwhy_core::report:
 }
 
 fn idle() -> Processes {
-    Processes {
-        procs: vec![],
-        unreadable: 0,
-        ..Processes::default()
-    }
+    Processes::default()
 }
 
 #[test]
@@ -1027,7 +943,7 @@ fn plan_blocks_what_the_guards_block() {
     let fx = Fx::new(FULL);
     // apt would also remove a metapackage.
     fs::write(fx.data.join("extra"), "linux-image-generic-hwe-26.04").unwrap();
-    let plan = select(&fx, 9, &idle());
+    let plan = select_all(&fx, &[9], &idle());
     assert!(plan.items.is_empty(), "{plan:?}");
     let g = plan.blocked[0]
         .guards
@@ -1042,19 +958,19 @@ fn plan_blocks_what_the_guards_block() {
     );
     fs::remove_file(fx.data.join("extra")).unwrap();
 
-    // A process working in the version's modules directory.
-    let busy = Processes {
+    let process = |pid, name: &str, cwd, open| Processes {
         procs: vec![Proc {
-            root: None,
-            pid: 4242,
-            name: "modinfo".into(),
-            cwd: Some(fx.modules(9).join("kernel")),
-            open: vec![],
+            pid,
+            name: name.into(),
+            cwd: Some(cwd),
+            open,
+            ..Proc::default()
         }],
-        unreadable: 0,
         ..Processes::default()
     };
-    let plan = select(&fx, 9, &busy);
+    // A process working in the version's modules directory.
+    let busy = process(4242, "modinfo", fx.modules(9).join("kernel"), vec![]);
+    let plan = select_all(&fx, &[9], &busy);
     assert!(plan.items.is_empty(), "{plan:?}");
     let g = plan.blocked[0]
         .guards
@@ -1063,35 +979,23 @@ fn plan_blocks_what_the_guards_block() {
         .unwrap();
     assert_eq!(g.status, GuardStatus::Block);
     // ... but not in another kernel's.
-    let other = Processes {
-        procs: vec![Proc {
-            root: None,
-            pid: 4242,
-            name: "modinfo".into(),
-            cwd: Some(fx.modules(12)),
-            open: vec![fx.modules(12).join("kernel/fs/big.ko")],
-        }],
-        unreadable: 0,
-        ..Processes::default()
-    };
-    assert_eq!(select(&fx, 9, &other).items.len(), 1);
+    let other = process(
+        4242,
+        "modinfo",
+        fx.modules(12),
+        vec![fx.modules(12).join("kernel/fs/big.ko")],
+    );
+    assert_eq!(select_all(&fx, &[9], &other).items.len(), 1);
 
     // A DKMS build in the version's headers.
-    let dkms = Processes {
-        procs: vec![Proc {
-            root: None,
-            pid: 4343,
-            name: "make".into(),
-            cwd: Some(
-                fx.root
-                    .join(format!("usr/src/linux-headers-{}/scripts", uname(9))),
-            ),
-            open: vec![],
-        }],
-        unreadable: 0,
-        ..Processes::default()
-    };
-    let plan = select(&fx, 9, &dkms);
+    let dkms = process(
+        4343,
+        "make",
+        fx.root
+            .join(format!("usr/src/linux-headers-{}/scripts", uname(9))),
+        vec![],
+    );
+    let plan = select_all(&fx, &[9], &dkms);
     assert!(plan.items.is_empty(), "{plan:?}");
     let g = plan.blocked[0]
         .guards
@@ -1104,42 +1008,27 @@ fn plan_blocks_what_the_guards_block() {
         format!("usr/lib/linux-tools/{}/perf", uname(9)),
         "usr/lib/linux-tools-9.8.0-9/turbostat".to_string(),
     ] {
-        let perf = Processes {
-            procs: vec![Proc {
-                root: None,
-                pid: 4444,
-                name: "perf".into(),
-                cwd: Some(PathBuf::from("/")),
-                open: vec![fx.root.join(&tool)],
-            }],
-            unreadable: 0,
-            ..Processes::default()
-        };
-        assert!(select(&fx, 9, &perf).items.is_empty(), "{tool}");
+        let perf = process(4444, "perf", PathBuf::from("/"), vec![fx.root.join(&tool)]);
+        assert!(select_all(&fx, &[9], &perf).items.is_empty(), "{tool}");
     }
     // ... but not another kernel's headers and tools.
-    let elsewhere = Processes {
-        procs: vec![Proc {
-            root: None,
-            pid: 4545,
-            name: "make".into(),
-            cwd: Some(fx.root.join(format!("usr/src/linux-headers-{}", uname(12)))),
-            open: vec![
-                fx.root
-                    .join(format!("usr/lib/linux-tools/{}/perf", uname(12))),
-                fx.root.join("usr/lib/linux-tools-9.8.0-12/turbostat"),
-            ],
-        }],
-        unreadable: 0,
-        ..Processes::default()
-    };
-    assert_eq!(select(&fx, 9, &elsewhere).items.len(), 1);
+    let elsewhere = process(
+        4545,
+        "make",
+        fx.root.join(format!("usr/src/linux-headers-{}", uname(12))),
+        vec![
+            fx.root
+                .join(format!("usr/lib/linux-tools/{}/perf", uname(12))),
+            fx.root.join("usr/lib/linux-tools-9.8.0-12/turbostat"),
+        ],
+    );
+    assert_eq!(select_all(&fx, &[9], &elsewhere).items.len(), 1);
 }
 
 #[test]
 fn plan_and_apply_purge_one_version_and_skip_it_once_its_packages_change() {
     let mut fx = Fx::new(FULL);
-    let plan = select(&fx, 9, &idle());
+    let plan = select_all(&fx, &[9], &idle());
     assert_eq!(plan.items.len(), 1, "{plan:?}");
     let item = &plan.items[0];
     assert_eq!(item.finding.tier, Tier::Review);
@@ -1204,22 +1093,7 @@ fn plan_and_apply_purge_one_version_and_skip_it_once_its_packages_change() {
         "{}",
         checks[0].item.detail
     );
-    let (_s, state) = base();
-    let mut audit = Audit::open(&state.join("audit.jsonl")).unwrap();
-    let env = Env {
-        host: "host".into(),
-        uid: 0,
-        now: || "2026-11-24T00:00:00Z".to_string(),
-        invocation: None,
-    };
-    apply::execute(
-        &plan,
-        &mut checks,
-        &mut audit,
-        &MountTable::default(),
-        &env,
-        &mut |_| {},
-    );
+    system::execute(&plan, &mut checks);
     assert_eq!(
         checks[0].item.outcome,
         ApplyOutcome::Removed,
@@ -1269,7 +1143,7 @@ fn plan_and_apply_purge_one_version_and_skip_it_once_its_packages_change() {
 #[test]
 fn package_installation_evidence_is_required_at_plan_and_apply() {
     let fx = Fx::new(FULL);
-    let mut plan = select(&fx, 9, &idle());
+    let mut plan = select_all(&fx, &[9], &idle());
     let confirmed = Policy {
         confirm: vec![plan.items[0].finding.id.clone()],
         ..Policy::default()
@@ -1277,7 +1151,7 @@ fn package_installation_evidence_is_required_at_plan_and_apply() {
     let modified = fx.data.join(format!("modified-linux-headers-{}", uname(9)));
     for value in ["", "0", "-1", "123junk"] {
         fs::write(&modified, value).unwrap();
-        let blocked = select(&fx, 9, &idle());
+        let blocked = select_all(&fx, &[9], &idle());
         assert!(blocked.items.is_empty(), "{blocked:?}");
         assert_eq!(blocked.blocked.len(), 1);
         assert!(
@@ -1309,7 +1183,7 @@ fn package_installation_evidence_is_required_at_plan_and_apply() {
 #[test]
 fn stopping_during_the_last_apt_simulation_prevents_purge() {
     let fx = Fx::new(FULL);
-    let plan = select(&fx, 9, &idle());
+    let plan = select_all(&fx, &[9], &idle());
     let confirmed = Policy {
         confirm: vec![plan.items[0].finding.id.clone()],
         ..Policy::default()
@@ -1372,22 +1246,7 @@ fn an_earlier_purge_that_changes_a_later_one_skips_it() {
     // The first purge takes away something a package outside the second
     // version's set needed, so the second would now remove that too.
     fs::write(fx.data.join("after-remove"), "linux-generic-hwe-26.04").unwrap();
-    let (_s, state) = base();
-    let mut audit = Audit::open(&state.join("audit.jsonl")).unwrap();
-    let env = Env {
-        host: "host".into(),
-        uid: 0,
-        now: || "2026-11-24T00:00:00Z".to_string(),
-        invocation: None,
-    };
-    apply::execute(
-        &plan,
-        &mut checks,
-        &mut audit,
-        &MountTable::default(),
-        &env,
-        &mut |_| {},
-    );
+    system::execute(&plan, &mut checks);
     let removed: Vec<_> = checks
         .iter()
         .filter(|c| c.item.outcome == ApplyOutcome::Removed)

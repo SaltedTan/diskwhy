@@ -1,5 +1,8 @@
 //! `tool-versions` on fake home directories.
 
+pub mod common;
+
+use common::{file, scan_tree_4 as scan_tree};
 use std::fs;
 use std::os::unix::fs::{MetadataExt, symlink};
 use std::path::{Path, PathBuf};
@@ -9,32 +12,13 @@ use dwhy_core::apply::{self, Policy};
 use dwhy_core::detect::{self, DetectContext, Detector, finding_id};
 use dwhy_core::detectors::{ToolVersions, registry};
 use dwhy_core::guard::Processes;
-use dwhy_core::mounts::MountTable;
 use dwhy_core::plan::{self, Selection};
 use dwhy_core::report::{
-    ActionKind, ApplyOutcome, DockerSocket, Finding, GuardStatus, PlanScan, Tier, ToolStatus,
+    ActionKind, ApplyOutcome, DockerSocket, Finding, GuardStatus, Plan, PlanScan, Tier, ToolStatus,
 };
-use dwhy_core::scan::{self, Progress, ScanOptions};
 use dwhy_core::tree::ScanTree;
 
 const MB: usize = 1 << 20;
-
-fn scan_tree(root: &Path) -> ScanTree {
-    let roots = scan::prepare_roots(&[root.to_path_buf()], true).unwrap();
-    let opts = ScanOptions {
-        min_dir_bytes: 0,
-        threads: 4,
-        ..ScanOptions::default()
-    };
-    scan::scan(
-        &roots,
-        &opts,
-        &MountTable::read().unwrap(),
-        &Progress::default(),
-    )
-    .unwrap()
-    .tree
-}
 
 /// `tools`: (name, on PATH at) for each tool that is installed.
 fn ctx(home: &Path, tools: &[(&str, &str)]) -> DetectContext {
@@ -104,11 +88,6 @@ fn paths(f: &[Finding]) -> Vec<String> {
 
 fn s(p: &Path) -> String {
     p.to_string_lossy().into_owned()
-}
-
-fn file(path: &Path, size: usize) {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, vec![7u8; size]).unwrap();
 }
 
 fn text(path: &Path, body: &str) {
@@ -899,6 +878,33 @@ fn claude_code_versions_keep_current_and_newest() {
     );
 }
 
+fn build_plan(
+    home: &Path,
+    ctx: &DetectContext,
+    procs: &Processes,
+    findings: Vec<Finding>,
+    tree: &ScanTree,
+) -> Plan {
+    plan::build(
+        findings,
+        &Selection {
+            tier: Some(Tier::Rebuildable),
+            select: vec![],
+            free: None,
+        },
+        tree,
+        ctx,
+        procs,
+        "host".into(),
+        PlanScan {
+            roots: vec![s(home)],
+            one_filesystem: true,
+            detectors: Some(vec!["tool-versions".into()]),
+        },
+    )
+    .unwrap()
+}
+
 #[test]
 fn old_claude_and_vscode_files_use_their_measured_identity_for_cleanup() {
     let temp = tempfile::tempdir().unwrap();
@@ -925,26 +931,7 @@ fn old_claude_and_vscode_files_use_their_measured_identity_for_cleanup() {
     let findings = detect(&tree);
     assert_eq!(paths(&findings), old.each_ref().map(|p| s(p)));
     let procs = Processes::default();
-    let build = || {
-        plan::build(
-            findings.clone(),
-            &Selection {
-                tier: Some(Tier::Rebuildable),
-                select: vec![],
-                free: None,
-            },
-            &tree,
-            &ctx,
-            &procs,
-            "host".into(),
-            PlanScan {
-                roots: vec![s(&home)],
-                one_filesystem: true,
-                detectors: Some(vec!["tool-versions".into()]),
-            },
-        )
-        .unwrap()
-    };
+    let build = || build_plan(&home, &ctx, &procs, findings.clone(), &tree);
     let plan = build();
     assert!(plan.blocked.is_empty());
     assert_eq!(plan.items.len(), old.len());
@@ -1173,26 +1160,7 @@ fn a_vscode_cli_that_was_a_directory_when_walked_is_never_planned_as_a_file() {
     )];
     let detect = |tree| detect::run_with(tree, &ctx, &detectors, Some(&["tool-versions".into()])).0;
     let procs = Processes::default();
-    let build = |findings: Vec<Finding>, tree: &ScanTree| {
-        plan::build(
-            findings,
-            &Selection {
-                tier: Some(Tier::Rebuildable),
-                select: vec![],
-                free: None,
-            },
-            tree,
-            &ctx,
-            &procs,
-            "host".into(),
-            PlanScan {
-                roots: vec![s(&home)],
-                one_filesystem: true,
-                detectors: Some(vec!["tool-versions".into()]),
-            },
-        )
-        .unwrap()
-    };
+    let build = |findings, tree: &ScanTree| build_plan(&home, &ctx, &procs, findings, tree);
     // A plan made while it is a regular file.
     file(&old, 2 * MB);
     fs::File::open(&old).unwrap().set_modified(mtime).unwrap();

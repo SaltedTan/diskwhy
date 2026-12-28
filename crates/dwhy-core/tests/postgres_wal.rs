@@ -532,7 +532,6 @@ fn api_only_takes_the_command_from_the_log_when_the_command_line_has_none() {
 
 #[test]
 fn archive_settings_only_export_modes_and_durations() {
-    let sep = postgres_wal::FIELD_SEP;
     for (mode, timeout, expected_mode, expected_timeout) in [
         ("On", "10s", Some("on"), Some("10s")),
         ("ALWAYS", "1.5 min", Some("always"), Some("1.5 min")),
@@ -546,10 +545,8 @@ fn archive_settings_only_export_modes_and_durations() {
         ("on", "10 sec", Some("on"), None),
     ] {
         let mut fake = Fake::recorded("psql-failing.txt");
-        let mut row: Vec<_> = fake.psql.as_ref().unwrap().split(sep).collect();
-        row[6] = mode;
-        row[8] = timeout;
-        fake.psql = Ok(row.join(&sep.to_string()));
+        set_field(&mut fake, 6, mode);
+        set_field(&mut fake, 8, timeout);
         let sql = probe(&fake);
         assert_eq!(evidence(&sql).source, EvidenceSource::Psql);
 
@@ -1287,7 +1284,6 @@ fn assert_unreadable_daemon_log(f: &Finding, private: &str) {
 
 #[test]
 fn failed_wal_evidence_accepts_only_postgres_archive_filenames() {
-    let sep = postgres_wal::FIELD_SEP;
     for (wal, expected) in [
         ("000000010000000A0000009F", Some("000000010000000A0000009F")),
         (
@@ -1306,9 +1302,7 @@ fn failed_wal_evidence_accepts_only_postgres_archive_filenames() {
         ("000000010000000A0000009F.0000008.backup", None),
     ] {
         let mut fake = Fake::recorded("psql-failing.txt");
-        let mut fields: Vec<_> = fake.psql.as_ref().unwrap().split(sep).collect();
-        fields[5] = wal;
-        fake.psql = Ok(fields.join(&sep.to_string()));
+        set_field(&mut fake, 5, wal);
         let sql = probe(&fake);
         assert_eq!(evidence(&sql).last_failed_wal.as_deref(), expected, "{wal}");
         assert_eq!(evidence(&sql).source, EvidenceSource::Psql);
@@ -1368,14 +1362,11 @@ fn statements_and_unrelated_details_do_not_supply_archiver_evidence() {
 #[test]
 fn curl_operands_only_name_hosts_backed_by_docker() {
     let mut fake = Fake::recorded("psql-failing.txt");
-    let mut fields: Vec<_> = fake
-        .psql
-        .as_ref()
-        .unwrap()
-        .split(postgres_wal::FIELD_SEP)
-        .collect();
-    fields[7] = "curl --proxy-user 'https://SECRET' -T %p https://minio/wal/%f";
-    fake.psql = Ok(fields.join(&postgres_wal::FIELD_SEP.to_string()));
+    set_field(
+        &mut fake,
+        7,
+        "curl --proxy-user 'https://SECRET' -T %p https://minio/wal/%f",
+    );
 
     // The proxy credential names no host; only the destination counts.
     let f = probe(&fake);
@@ -1544,10 +1535,7 @@ fn every_archive_command_source_exports_only_program_and_hosts() {
         for source in ["sql", "inspect", "log"] {
             let mut fake = Fake::recorded("psql-failing.txt");
             if source == "sql" {
-                let output = fake.psql.as_ref().unwrap();
-                let mut fields: Vec<_> = output.split(postgres_wal::FIELD_SEP).collect();
-                fields[7] = command;
-                fake.psql = Ok(fields.join(&postgres_wal::FIELD_SEP.to_string()));
+                set_field(&mut fake, 7, command);
             } else {
                 fake.psql = Err(PsqlError::Exec);
                 fake.edit(&format!("/containers/{PG}/json"), |v| {
@@ -1622,10 +1610,7 @@ fn every_archive_command_source_exports_only_program_and_hosts() {
 #[test]
 fn disabled_archiving_keeps_history_without_repair_advice() {
     let mut fake = Fake::recorded("psql-failing.txt");
-    let output = fake.psql.as_ref().unwrap();
-    let mut fields: Vec<_> = output.split(postgres_wal::FIELD_SEP).collect();
-    fields[6] = "off";
-    fake.psql = Ok(fields.join(&postgres_wal::FIELD_SEP.to_string()));
+    set_field(&mut fake, 6, "off");
     let f = probe(&fake);
     assert!(f.reason.contains("archiving is off"), "{}", f.reason);
     assert!(!f.reason.contains("archiving is failing"), "{}", f.reason);
@@ -1702,10 +1687,7 @@ fn archive_command_shell_forms_find_the_destination() {
         ),
     ] {
         let mut fake = Fake::recorded("psql-failing.txt");
-        let output = fake.psql.as_ref().unwrap();
-        let mut fields: Vec<_> = output.split(postgres_wal::FIELD_SEP).collect();
-        fields[7] = command;
-        fake.psql = Ok(fields.join(&postgres_wal::FIELD_SEP.to_string()));
+        set_field(&mut fake, 7, command);
         let f = probe(&fake);
         let ev = evidence(&f);
         assert_eq!(ev.archive_program.as_deref(), Some(program), "{command}");

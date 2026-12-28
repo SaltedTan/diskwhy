@@ -22,6 +22,17 @@ fn daemon() -> docker::Snapshot {
     }
 }
 
+fn retag_ci_runner(now: &mut docker::Snapshot) {
+    let images = now.df.images.as_mut().unwrap();
+    let ci = images.iter_mut().find(|i| i.id.contains("dddd")).unwrap();
+    // ci-runner:local moved to a new build; the old image keeps ci-runner:v2.
+    ci.repo_tags = Some(vec!["ci-runner:v2".into()]);
+    let mut rebuilt = ci.clone();
+    rebuilt.id = "sha256:9999000000000000000000000000000000000000000000000000000000000009".into();
+    rebuilt.repo_tags = Some(vec!["ci-runner:local".into()]);
+    images.push(rebuilt);
+}
+
 fn findings(d: &docker::Snapshot) -> Vec<Finding> {
     let ctx = DetectContext {
         uid: 1000,
@@ -368,13 +379,7 @@ fn growth_is_withheld_when_a_name_moved_to_another_object() {
     // ci-runner:local moved to a new build; the old image keeps ci-runner:v2.
     let path = "docker://image/ci-runner:local";
     base.findings.push(saved_finding("docker-image", path));
-    let images = now.df.images.as_mut().unwrap();
-    let ci = images.iter_mut().find(|i| i.id.contains("dddd")).unwrap();
-    ci.repo_tags = Some(vec!["ci-runner:v2".into()]);
-    let mut rebuilt = ci.clone();
-    rebuilt.id = "sha256:9999000000000000000000000000000000000000000000000000000000000009".into();
-    rebuilt.repo_tags = Some(vec!["ci-runner:local".into()]);
-    images.push(rebuilt);
+    retag_ci_runner(&mut now);
     let mut f = explain::pick(findings(&now), path, None)
         .0
         .expect("the rebuilt image is detected under the tag");
@@ -398,14 +403,7 @@ fn growth_is_withheld_when_a_name_moved_to_another_object() {
 #[test]
 fn images_are_matched_by_id_across_tags() {
     let mut now = daemon();
-    let images = now.df.images.as_mut().unwrap();
-    let ci = images.iter_mut().find(|i| i.id.contains("dddd")).unwrap();
-    // ci-runner:local moved to a new build; the old image keeps ci-runner:v2.
-    ci.repo_tags = Some(vec!["ci-runner:v2".into()]);
-    let mut rebuilt = ci.clone();
-    rebuilt.id = "sha256:9999000000000000000000000000000000000000000000000000000000000009".into();
-    rebuilt.repo_tags = Some(vec!["ci-runner:local".into()]);
-    images.push(rebuilt);
+    retag_ci_runner(&mut now);
     let out = explain_now("docker-image", "docker://image/ci-runner:local", &now);
     assert!(!out.gone);
     assert_eq!(out.path, "docker://image/ci-runner:v2");

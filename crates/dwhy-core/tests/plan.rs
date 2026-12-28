@@ -1,70 +1,24 @@
 //! Plans: selection, guards, fingerprints, expiry, on temp-dir fixtures.
 //! Needs `git` on PATH.
 
+pub mod common;
+
+use common::{base, git::ctx, now, project::tree_with_mounted_child, scan_tree};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use dwhy_core::detect::{DetectContext, finding_id};
-use dwhy_core::docker::Source;
+use dwhy_core::detect::finding_id;
 use dwhy_core::guard::{Proc, Processes};
 use dwhy_core::mounts::MountTable;
 use dwhy_core::plan::{self, Selection, TTL_SECS, Unusable};
 use dwhy_core::report::{
-    Action, ActionKind, DockerSocket, Finding, GuardResult, GuardStatus, HigherTierAvailable, Plan,
-    PlanItem, PlanScan, Recovery, Tier, ToolStatus,
+    Action, ActionKind, Finding, GuardResult, GuardStatus, HigherTierAvailable, Plan, PlanItem,
+    PlanScan, Recovery, Tier,
 };
 use dwhy_core::scan::{self, Progress, ScanOptions};
 use dwhy_core::tree::ScanTree;
-
-fn scan_tree(root: &Path) -> ScanTree {
-    let roots = scan::prepare_roots(&[root.to_path_buf()], true).unwrap();
-    let opts = ScanOptions {
-        min_dir_bytes: 0,
-        threads: 2,
-        ..ScanOptions::default()
-    };
-    scan::scan(
-        &roots,
-        &opts,
-        &MountTable::read().unwrap(),
-        &Progress::default(),
-    )
-    .unwrap()
-    .tree
-}
-
-fn now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64
-}
-
-fn ctx() -> DetectContext {
-    DetectContext {
-        uid: 1000,
-        root: false,
-        home: None,
-        now: now(),
-        tools: vec![ToolStatus {
-            name: "git".into(),
-            path: Some("/usr/bin/git".into()),
-            off_path: None,
-            enables: vec![],
-        }],
-        docker_socket: DockerSocket {
-            path: "/nonexistent".into(),
-            exists: false,
-            accessible: false,
-        },
-        docker: Source::none(),
-        cancel: Default::default(),
-        scratch_paths: Vec::new(),
-        scratch_stale_days: dwhy_core::detectors::SCRATCH_STALE_DAYS,
-    }
-}
 
 fn finding(detector: &str, path: &Path, bytes: u64, tier: Tier) -> Finding {
     let path = path.to_string_lossy().into_owned();
@@ -93,12 +47,6 @@ fn finding(detector: &str, path: &Path, bytes: u64, tier: Tier) -> Finding {
             how: None,
         },
     }
-}
-
-fn base() -> (tempfile::TempDir, PathBuf) {
-    let t = tempfile::tempdir().unwrap();
-    let p = fs::canonicalize(t.path()).unwrap();
-    (t, p)
 }
 
 fn dir(p: &Path) -> PathBuf {
@@ -151,6 +99,16 @@ fn tiers(b: &Path) -> Vec<Finding> {
         finding("stale-tree", &dir(&b.join("old")), 300, Tier::Review),
         finding("trash", &dir(&b.join("trash")), 400, Tier::Blocked),
     ]
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let st = common::git::command(dir)
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(st.success(), "git {args:?}");
 }
 
 #[test]
@@ -253,11 +211,7 @@ fn unknown_or_advice_selection_is_an_error() {
     advice.path = "docker://volume/pg".into();
     advice.id = finding_id("docker-volume", &advice.path);
     advice.action.kind = ActionKind::Advice;
-    let sel = Selection {
-        tier: None,
-        select: vec![advice.id.clone()],
-        free: None,
-    };
+    let sel = sel_of(&advice);
     let err = plan::select(vec![advice.clone()], &sel).unwrap_err();
     assert!(err.contains("only advice"), "{err}");
     // Not picked by a ceiling either.
@@ -270,21 +224,25 @@ fn unknown_or_advice_selection_is_an_error() {
     assert!(picked.is_empty());
 }
 
-#[test]
-fn guard_blocked_finding_moves_to_blocked() {
-    let (_t, b) = base();
-    let busy = dir(&b.join("cache"));
-    let procs = Processes {
+fn process_in(cwd: PathBuf) -> Processes {
+    Processes {
         procs: vec![Proc {
             root: None,
             pid: 4242,
             name: "uv".into(),
-            cwd: Some(busy.join("sub")),
+            cwd: Some(cwd),
             open: vec![],
         }],
         unreadable: 0,
         ..Processes::default()
-    };
+    }
+}
+
+#[test]
+fn guard_blocked_finding_moves_to_blocked() {
+    let (_t, b) = base();
+    let busy = dir(&b.join("cache"));
+    let procs = process_in(busy.join("sub"));
     let p = build(&b, tiers(&b), &Selection::default(), &procs);
     assert!(p.items.is_empty());
     assert_eq!(p.blocked.len(), 1);
@@ -303,17 +261,7 @@ fn guard_blocked_finding_moves_to_blocked() {
 fn only_a_named_blocked_finding_counts_as_selected_blocked() {
     let (_t, b) = base();
     let busy = dir(&b.join("cache"));
-    let procs = Processes {
-        procs: vec![Proc {
-            root: None,
-            pid: 4242,
-            name: "uv".into(),
-            cwd: Some(busy.clone()),
-            open: vec![],
-        }],
-        unreadable: 0,
-        ..Processes::default()
-    };
+    let procs = process_in(busy.clone());
     // Picked by the default ceiling: listed as blocked, not a skip.
     let by_tier = build(&b, tiers(&b), &Selection::default(), &procs);
     assert_eq!(by_tier.blocked.len(), 1);
@@ -335,11 +283,7 @@ fn only_a_named_blocked_finding_counts_as_selected_blocked() {
 
     // A detector-blocked finding named by --select is a skip too.
     let trash = found.iter().find(|f| f.detector == "trash").unwrap();
-    let sel = Selection {
-        tier: None,
-        select: vec![trash.id.clone()],
-        free: None,
-    };
+    let sel = sel_of(trash);
     assert!(plan::selected_blocked(&build(
         &b,
         found.clone(),
@@ -385,43 +329,6 @@ fn nested_items_count_once() {
     assert_eq!(p.bytes, 500);
 }
 
-/// A scan of `outer` and `outer/child` as two roots, as when `child` is
-/// another filesystem in a one-filesystem scan: the mount table names
-/// `child` as a mount point, so the outer walk does not enter it.
-fn tree_with_mounted_child(outer: &Path) -> ScanTree {
-    let child = outer.join("child");
-    let mounts = MountTable {
-        mounts: vec![dwhy_core::mounts::Mount {
-            id: 1,
-            parent: 0,
-            major: 0,
-            minor: 0,
-            root: "/".into(),
-            mount_point: child.clone(),
-            fstype: "ext4".into(),
-            source: "/dev/fixture".into(),
-        }],
-    };
-    let opts = ScanOptions {
-        min_dir_bytes: 0,
-        threads: 2,
-        ..ScanOptions::default()
-    };
-    let result = scan::scan(
-        &[outer.to_path_buf(), child.clone()],
-        &opts,
-        &mounts,
-        &Progress::default(),
-    )
-    .unwrap();
-    assert_eq!(result.skipped_mounts.len(), 1, "the outer walk skips child");
-    let tree = result.tree;
-    assert_eq!(tree.roots().len(), 2);
-    let child_node = tree.find(&child).unwrap();
-    assert_eq!(tree.parent(child_node), None, "child is its own root");
-    tree
-}
-
 #[test]
 fn a_separately_scanned_mount_below_another_root_counts_on_its_own() {
     let (_t, b) = base();
@@ -429,7 +336,6 @@ fn a_separately_scanned_mount_below_another_root_counts_on_its_own() {
     let child = dir(&outer.join("child"));
     let sub = dir(&outer.join("sub"));
     let tree = tree_with_mounted_child(&outer);
-    let s = |p: &Path| p.to_string_lossy().into_owned();
     let (outer_s, child_s, sub_s) = (s(&outer), s(&child), s(&sub));
     let (child_file, sub_file) = (s(&child.join("file")), s(&sub.join("file")));
     let items = [
@@ -464,10 +370,7 @@ fn a_separately_scanned_mount_below_another_root_counts_on_its_own() {
     assert_eq!(p.bytes, 1300, "child counts; sub is inside outer");
 }
 
-/// A plan of `outer` (1000), `outer/child` (300, its own scan root) and
-/// `outer/sub` (100, inside the outer root's walk), with both roots listed
-/// in `plan.scan.roots`, as `dwhy plan` writes it.
-fn plan_with_mounted_child(b: &Path) -> (Plan, PathBuf, PathBuf) {
+fn mounted_cache_findings(b: &Path) -> (ScanTree, PathBuf, PathBuf, Vec<Finding>) {
     let outer = dir(&b.join("outer"));
     let child = dir(&outer.join("child"));
     let sub = dir(&outer.join("sub"));
@@ -477,6 +380,14 @@ fn plan_with_mounted_child(b: &Path) -> (Plan, PathBuf, PathBuf) {
         finding("user-cache", &child, 300, Tier::Regenerable),
         finding("user-cache", &sub, 100, Tier::Regenerable),
     ];
+    (tree, outer, child, found)
+}
+
+/// A plan of `outer` (1000), `outer/child` (300, its own scan root) and
+/// `outer/sub` (100, inside the outer root's walk), with both roots listed
+/// in `plan.scan.roots`, as `dwhy plan` writes it.
+fn plan_with_mounted_child(b: &Path) -> (Plan, PathBuf, PathBuf) {
+    let (tree, outer, child, found) = mounted_cache_findings(b);
     let mut p = build_from(&tree, &outer, found, &Selection::default());
     p.scan.roots = [&outer, &child]
         .iter()
@@ -696,17 +607,17 @@ fn a_root_replaced_after_the_walk_is_blocked() {
     );
 
     // Selected by id, by path and by the tier ceiling: never an item.
-    let by_id = Selection {
-        tier: None,
-        select: vec![f.id.clone()],
-        free: None,
+    let by_id = sel_of(&f);
+    let by_path = Selection {
+        select: vec![f.path.clone()],
+        ..Selection::default()
     };
     let by_tier = Selection {
         tier: Some(Tier::Rebuildable),
         select: vec![],
         free: None,
     };
-    for sel in [&by_id, &by_tier] {
+    for sel in [&by_id, &by_path, &by_tier] {
         let p = build_from(&tree, &b, vec![f.clone()], sel);
         assert!(p.items.is_empty(), "{:?}", p.items);
         assert_eq!(p.blocked.len(), 1);
@@ -854,32 +765,6 @@ fn a_finding_outside_the_walk_is_blocked() {
         "{:?}",
         p.blocked[0].guards
     );
-}
-
-fn git(dir: &Path, args: &[&str]) {
-    let st = Command::new("git")
-        .args([
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "init.defaultBranch=main",
-        ])
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_AUTHOR_NAME", "t")
-        .env("GIT_AUTHOR_EMAIL", "t@example.com")
-        .env("GIT_COMMITTER_NAME", "t")
-        .env("GIT_COMMITTER_EMAIL", "t@example.com")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .unwrap();
-    assert!(st.success(), "git {args:?}");
 }
 
 #[test]
@@ -1092,11 +977,9 @@ fn scan_root_dev_is_optional_in_plan_files() {
     item_at(&mut p, &child).scan_root_dev = Some(7);
     let text = plan::to_json(&p).unwrap();
     assert!(text.contains("\"scan_root_dev\": 7"), "{text}");
-    let back = plan::parse(&text).unwrap();
+    let mut back = plan::parse(&text).unwrap();
     assert_eq!(back, p);
-    let outer = outer.to_string_lossy();
-    let read = back.items.iter().find(|i| i.finding.path == outer).unwrap();
-    assert_eq!(read.scan_root_dev, None);
+    assert_eq!(item_at(&mut back, &outer).scan_root_dev, None);
 }
 
 #[test]
@@ -1314,15 +1197,7 @@ fn free_counts_only_the_bytes_a_finding_adds() {
 #[test]
 fn free_counts_a_separately_scanned_mount_on_its_own() {
     let (_t, b) = base();
-    let outer = dir(&b.join("outer"));
-    let child = dir(&outer.join("child"));
-    let sub = dir(&outer.join("sub"));
-    let tree = tree_with_mounted_child(&outer);
-    let found = vec![
-        finding("user-cache", &outer, 1000, Tier::Regenerable),
-        finding("user-cache", &child, 300, Tier::Regenerable),
-        finding("user-cache", &sub, 100, Tier::Regenerable),
-    ];
+    let (tree, outer, child, found) = mounted_cache_findings(&b);
     let p = build_from(&tree, &b, found, &goal(Tier::Regenerable, 1200));
     assert_eq!(item_paths(&p), [s(&outer), s(&child)], "sub adds nothing");
     assert_eq!(p.bytes, 1300);
@@ -1333,17 +1208,7 @@ fn free_counts_a_separately_scanned_mount_on_its_own() {
 fn free_skips_guard_blocked_and_advice_only_findings() {
     let (_t, b) = base();
     let busy = dir(&b.join("busy"));
-    let procs = Processes {
-        procs: vec![Proc {
-            root: None,
-            pid: 4242,
-            name: "uv".into(),
-            cwd: Some(busy.clone()),
-            open: vec![],
-        }],
-        unreadable: 0,
-        ..Processes::default()
-    };
+    let procs = process_in(busy.clone());
     let mut advice = finding(
         "user-cache",
         &dir(&b.join("advice")),

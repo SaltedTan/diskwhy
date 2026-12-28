@@ -1,15 +1,15 @@
 //! `venv` on temp-dir fixtures.
 
+pub mod common;
+
+use common::{base as tmp, ctx, file as write, scan_tree_4 as scan_tree};
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use dwhy_core::detect::{self, DetectContext, Detector};
+use dwhy_core::detect::{self, Detector};
 use dwhy_core::detectors::Venv;
-use dwhy_core::mounts::MountTable;
-use dwhy_core::report::{ActionKind, DockerSocket, Finding, Tier};
-use dwhy_core::scan::{self, Progress, ScanOptions};
+use dwhy_core::report::{ActionKind, Finding, Tier};
 use dwhy_core::tree::ScanTree;
 
 const MB: usize = 1 << 20;
@@ -19,56 +19,6 @@ implementation = CPython\nuv = 0.13.1\nversion_info = 3.12.4\n\
 include-system-site-packages = false\n";
 const VENV_CFG: &str = "home = /usr/bin\ninclude-system-site-packages = false\n\
 version = 3.14.4\nexecutable = /usr/bin/python3.14\n";
-
-fn scan_tree(root: &Path) -> ScanTree {
-    let roots = scan::prepare_roots(&[root.to_path_buf()], true).unwrap();
-    let opts = ScanOptions {
-        min_dir_bytes: 0,
-        threads: 4,
-        ..ScanOptions::default()
-    };
-    scan::scan(
-        &roots,
-        &opts,
-        &MountTable::read().unwrap(),
-        &Progress::default(),
-    )
-    .unwrap()
-    .tree
-}
-
-fn ctx() -> DetectContext {
-    DetectContext {
-        uid: 1000,
-        root: false,
-        home: None,
-        now: SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64,
-        tools: vec![],
-        docker_socket: DockerSocket {
-            path: "/nonexistent".into(),
-            exists: false,
-            accessible: false,
-        },
-        docker: dwhy_core::docker::Source::none(),
-        cancel: Default::default(),
-        scratch_paths: Vec::new(),
-        scratch_stale_days: dwhy_core::detectors::SCRATCH_STALE_DAYS,
-    }
-}
-
-fn write(p: &Path, bytes: usize) {
-    fs::create_dir_all(p.parent().unwrap()).unwrap();
-    fs::write(p, vec![7u8; bytes]).unwrap();
-}
-
-fn tmp() -> (tempfile::TempDir, PathBuf) {
-    let t = tempfile::tempdir().unwrap();
-    let root = fs::canonicalize(t.path()).unwrap();
-    (t, root)
-}
 
 /// A venv at `dir/name` with `cfg` and `mb` MiB of packages, next to the
 /// given project files (a `pyproject.toml` declares a project). Returns the

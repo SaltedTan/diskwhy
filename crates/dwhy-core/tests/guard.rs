@@ -3,6 +3,9 @@
 //! target) and to pass when there is nothing to protect. Needs `git` and
 //! `sleep` on PATH.
 
+pub mod common;
+
+use common::{base, scan_tree_4 as scan_tree};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -11,29 +14,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use dwhy_core::detect::DetectContext;
 use dwhy_core::docker::{self, Info, Snapshot, Source};
 use dwhy_core::guard::{self, Proc, Processes};
-use dwhy_core::mounts::MountTable;
 use dwhy_core::report::{
     Action, ActionKind, DockerSocket, Finding, GuardResult, GuardStatus, Recovery, Tier, ToolStatus,
 };
-use dwhy_core::scan::{self, Progress, ScanOptions};
 use dwhy_core::tree::ScanTree;
-
-fn scan_tree(root: &Path) -> ScanTree {
-    let roots = scan::prepare_roots(&[root.to_path_buf()], true).unwrap();
-    let opts = ScanOptions {
-        min_dir_bytes: 0,
-        threads: 4,
-        ..ScanOptions::default()
-    };
-    scan::scan(
-        &roots,
-        &opts,
-        &MountTable::read().unwrap(),
-        &Progress::default(),
-    )
-    .unwrap()
-    .tree
-}
 
 fn ctx_with(git: Option<&str>, docker: std::sync::Arc<Source>) -> DetectContext {
     DetectContext {
@@ -117,35 +101,6 @@ fn get<'a>(g: &'a [GuardResult], name: &str) -> &'a GuardResult {
         .unwrap_or_else(|| panic!("no {name} guard in {g:?}"))
 }
 
-fn git(dir: &Path, args: &[&str]) {
-    let st = Command::new("git")
-        .args([
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "init.defaultBranch=main",
-        ])
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_AUTHOR_NAME", "t")
-        .env("GIT_AUTHOR_EMAIL", "t@example.com")
-        .env("GIT_COMMITTER_NAME", "t")
-        .env("GIT_COMMITTER_EMAIL", "t@example.com")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_COMMON_DIR")
-        .env_remove("GIT_OBJECT_DIRECTORY")
-        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .unwrap();
-    assert!(st.success(), "git {args:?} in {}", dir.display());
-}
-
 fn write(p: &Path, body: &str) {
     fs::create_dir_all(p.parent().unwrap()).unwrap();
     fs::write(p, body).unwrap();
@@ -174,10 +129,14 @@ fn pushed_repo(base: &Path, name: &str) -> PathBuf {
     repo
 }
 
-fn base() -> (tempfile::TempDir, PathBuf) {
-    let t = tempfile::tempdir().unwrap();
-    let p = fs::canonicalize(t.path()).unwrap();
-    (t, p)
+fn git(dir: &Path, args: &[&str]) {
+    let st = common::git::isolated_command(dir)
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(st.success(), "git {args:?} in {}", dir.display());
 }
 
 #[test]
@@ -374,11 +333,9 @@ fn linked_worktrees() {
     assert!(l.detail.contains("wt-branch"), "{}", l.detail);
 }
 
-#[test]
-fn submodule_whose_git_dir_goes_with_the_finding_blocks() {
-    let (_t, b) = base();
-    pushed_repo(&b, "lib");
-    let proj = pushed_repo(&b, "proj");
+fn project_with_submodule(b: &Path) -> PathBuf {
+    pushed_repo(b, "lib");
+    let proj = pushed_repo(b, "proj");
     let url = b.join("lib-remote.git");
     git(
         &proj,
@@ -392,6 +349,13 @@ fn submodule_whose_git_dir_goes_with_the_finding_blocks() {
             "lib",
         ],
     );
+    proj
+}
+
+#[test]
+fn submodule_whose_git_dir_goes_with_the_finding_blocks() {
+    let (_t, b) = base();
+    let proj = project_with_submodule(&b);
     let lib = proj.join("lib");
     commit(&lib, "one");
     commit(&lib, "two");
@@ -417,21 +381,7 @@ fn submodule_whose_git_dir_goes_with_the_finding_blocks() {
 #[test]
 fn submodule_moved_off_its_recorded_commit_is_dirty() {
     let (_t, b) = base();
-    pushed_repo(&b, "lib");
-    let proj = pushed_repo(&b, "proj");
-    let url = b.join("lib-remote.git");
-    git(
-        &proj,
-        &[
-            "-c",
-            "protocol.file.allow=always",
-            "submodule",
-            "add",
-            "-q",
-            url.to_str().unwrap(),
-            "lib",
-        ],
-    );
+    let proj = project_with_submodule(&b);
     git(&proj, &["commit", "-q", "-m", "add lib"]);
     git(&proj, &["push", "-q"]);
     // The submodule moves to a new, pushed commit; the superproject has not
@@ -512,21 +462,7 @@ fn bare_repositories() {
 #[test]
 fn removed_submodule_leaves_nothing_to_block() {
     let (_t, b) = base();
-    pushed_repo(&b, "lib");
-    let proj = pushed_repo(&b, "proj");
-    let url = b.join("lib-remote.git");
-    git(
-        &proj,
-        &[
-            "-c",
-            "protocol.file.allow=always",
-            "submodule",
-            "add",
-            "-q",
-            url.to_str().unwrap(),
-            "lib",
-        ],
-    );
+    let proj = project_with_submodule(&b);
     git(&proj, &["commit", "-q", "-m", "add lib"]);
     // `git rm` leaves .git/modules/lib behind, its work tree gone.
     git(&proj, &["rm", "-q", "lib"]);

@@ -3,120 +3,28 @@
 //! `GET /v2/snaps?select=all` body (`tests/data/snapd-snaps-all.json`,
 //! snapd 2.78), never the machine's snapd.
 
+pub mod common;
+
+use common::system::{self, Chmod, allocated, ctx, mtime, running_as_root, tool, touch, write};
+use common::{base, scan_tree};
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use dwhy_core::apply::{self, Audit, Env, Policy};
+use dwhy_core::apply::{self, Policy};
 use dwhy_core::detect::{self, DetectContext, Detector, finding_id, rfc3339};
 use dwhy_core::detectors::SnapRevisions;
 use dwhy_core::guard::{Proc, Processes};
-use dwhy_core::mounts::MountTable;
 use dwhy_core::plan::{self, Selection};
-use dwhy_core::report::{
-    ActionKind, ApplyOutcome, DetectorAvailability, DockerSocket, Finding, GuardStatus, PlanScan,
-    Tier, ToolStatus,
-};
-use dwhy_core::scan::{self, Progress, ScanOptions};
-use dwhy_core::tree::ScanTree;
+use dwhy_core::report::{ActionKind, ApplyOutcome, Finding, GuardStatus, PlanScan, Tier};
 
-const DAY: u64 = 86_400;
 const MIB: usize = 1 << 20;
 const FIXTURE: &str = include_str!("data/snapd-snaps-all.json");
 
-fn base() -> (tempfile::TempDir, PathBuf) {
-    let t = tempfile::tempdir().unwrap();
-    let p = fs::canonicalize(t.path()).unwrap();
-    (t, p)
-}
-
-fn scan_tree(root: &Path) -> ScanTree {
-    let roots = scan::prepare_roots(&[root.to_path_buf()], true).unwrap();
-    let opts = ScanOptions {
-        min_dir_bytes: 0,
-        threads: 2,
-        ..ScanOptions::default()
-    };
-    scan::scan(
-        &roots,
-        &opts,
-        &MountTable::read().unwrap(),
-        &Progress::default(),
-    )
-    .unwrap()
-    .tree
-}
-
-fn now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64
-}
-
-fn tool(name: &str, path: Option<&str>, off_path: Option<&str>) -> ToolStatus {
-    ToolStatus {
-        name: name.into(),
-        path: path.map(String::from),
-        off_path: off_path.map(String::from),
-        enables: vec![],
-    }
-}
-
-fn ctx(root: bool, tools: Vec<ToolStatus>) -> DetectContext {
-    DetectContext {
-        uid: if root { 0 } else { 1000 },
-        root,
-        home: None,
-        now: now(),
-        tools,
-        docker_socket: DockerSocket {
-            path: "/nonexistent".into(),
-            exists: false,
-            accessible: false,
-        },
-        docker: dwhy_core::docker::Source::none(),
-        cancel: Default::default(),
-        scratch_paths: Vec::new(),
-        scratch_stale_days: dwhy_core::detectors::SCRATCH_STALE_DAYS,
-    }
-}
-
-fn snap_tool() -> Vec<ToolStatus> {
-    vec![tool("snap", Some("/usr/bin/snap"), None)]
-}
-
 fn root_ctx() -> DetectContext {
-    ctx(true, snap_tool())
-}
-
-/// Writes `bytes` of data to `p`, last modified `days_ago` days ago.
-fn write(p: &Path, bytes: usize, days_ago: u64) {
-    fs::create_dir_all(p.parent().unwrap()).unwrap();
-    fs::write(p, vec![7u8; bytes]).unwrap();
-    touch(p, days_ago);
-}
-
-/// Sets the mtime of `p` (and every link to it) `days_ago` days back.
-fn touch(p: &Path, days_ago: u64) {
-    let t = SystemTime::now() - Duration::from_secs(days_ago * DAY);
-    fs::File::options()
-        .write(true)
-        .open(p)
-        .unwrap()
-        .set_modified(t)
-        .unwrap();
-}
-
-fn allocated(p: &Path) -> u64 {
-    fs::symlink_metadata(p).unwrap().blocks() * 512
-}
-
-fn mtime(p: &Path) -> i64 {
-    fs::symlink_metadata(p).unwrap().mtime()
+    ctx(true, vec![tool("snap", Some("/usr/bin/snap"), None)])
 }
 
 fn snapd_root(b: &Path) -> PathBuf {
@@ -134,18 +42,8 @@ fn cache_entry(b: &Path, n: u8) -> PathBuf {
         .join(format!("{:02x}", n).repeat(48))
 }
 
-/// The fixture listing with its paths moved under `b`.
-fn listing(b: &Path) -> Vec<u8> {
-    FIXTURE
-        .replace(
-            "\"/var/lib/snapd/",
-            &format!("\"{}/", snapd_root(b).display()),
-        )
-        .into_bytes()
-}
-
 fn detector(b: &Path) -> SnapRevisions {
-    SnapRevisions::with_listing(snapd_root(b), Ok(listing(b)))
+    SnapRevisions::with_listing(snapd_root(b), Ok(FIXTURE.as_bytes().to_vec()))
 }
 
 fn detect(b: &Path, scanned: &Path) -> Vec<Finding> {
@@ -158,46 +56,11 @@ fn paths(found: &[Finding]) -> Vec<&str> {
     found.iter().map(|f| f.path.as_str()).collect()
 }
 
-fn running_as_root() -> bool {
-    rustix::process::geteuid().is_root()
-}
-
-/// A `.snap` file for every revision the fixture lists, 2 MiB each: the
-/// disabled revisions are firefox 9057, core22 2955, core24 1643,
-/// desktop-security-center 188, gnome-46-2404 164, hwctl 123,
-/// prompting-client 222, snapd 28254, firmware-updater 258,
-/// canonical-livepatch 414 and snap-store 1504.
 fn populated(b: &Path) {
-    for (name, rev) in [
-        ("snap-store", "1504"),
-        ("snap-store", "1509"),
-        ("core24", "1643"),
-        ("core24", "2124"),
-        ("gtk-common-themes", "1535"),
-        ("core26", "750"),
-        ("desktop-security-center", "188"),
-        ("desktop-security-center", "206"),
-        ("snapd-desktop-integration", "391"),
-        ("prompting-client", "222"),
-        ("prompting-client", "228"),
-        ("firefox", "9057"),
-        ("firefox", "9137"),
-        ("lxd", "41228"),
-        ("core22", "2955"),
-        ("core22", "2987"),
-        ("mesa-2404", "1839"),
-        ("gnome-46-2404", "164"),
-        ("gnome-46-2404", "177"),
-        ("hwctl", "123"),
-        ("hwctl", "131"),
-        ("bare", "5"),
-        ("snapd", "28254"),
-        ("snapd", "28332"),
-        ("firmware-updater", "258"),
-        ("firmware-updater", "262"),
-        ("canonical-livepatch", "414"),
-        ("canonical-livepatch", "418"),
-    ] {
+    let listing: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
+    for entry in listing["result"].as_array().unwrap() {
+        let name = entry["name"].as_str().unwrap();
+        let rev = entry["revision"].as_str().unwrap();
         write(&snaps(b).join(format!("{name}_{rev}.snap")), 2 * MIB, 50);
     }
 }
@@ -908,15 +771,6 @@ fn a_cache_link_counts_only_in_a_cache_read_safely() {
     assert!(!has_firefox(&detect(&e, &e)));
 }
 
-/// Restores a directory's mode when dropped.
-struct Chmod(PathBuf, u32);
-
-impl Drop for Chmod {
-    fn drop(&mut self) {
-        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
-    }
-}
-
 #[test]
 fn an_unreadable_cache_counts_nothing_linked_into_it() {
     if running_as_root() {
@@ -955,44 +809,7 @@ fn runs_only_as_root_with_snap() {
     populated(&b);
     let tree = scan_tree(&b);
     let built: Vec<Box<dyn Detector>> = vec![Box::new(detector(&b))];
-    let run = |cx: &DetectContext| {
-        let (found, runs) = detect::run_with(&tree, cx, &built, None);
-        let r = runs
-            .into_iter()
-            .find(|r| r.name == "snap-revisions")
-            .unwrap();
-        (found.len(), r)
-    };
-
-    let (n, r) = run(&ctx(false, snap_tool()));
-    assert_eq!(
-        (n, r.ran, r.status),
-        (0, false, DetectorAvailability::Unavailable)
-    );
-    assert!(r.detail.contains("root"), "{}", r.detail);
-
-    let (n, r) = run(&ctx(true, vec![]));
-    assert_eq!(
-        (n, r.ran, r.status),
-        (0, false, DetectorAvailability::Unavailable)
-    );
-    assert!(r.detail.contains("snap"), "{}", r.detail);
-
-    let (n, r) = run(&ctx(true, snap_tool()));
-    assert_eq!(
-        (n, r.ran, r.status),
-        (11, true, DetectorAvailability::Available)
-    );
-    assert_eq!(r.findings, 11);
-}
-
-#[test]
-fn registered_in_the_registry() {
-    assert!(
-        dwhy_core::detectors::registry()
-            .iter()
-            .any(|d| d.name() == "snap-revisions")
-    );
+    system::assert_requires_root_and_tool(&tree, &built, "snap-revisions", "snap", 11);
 }
 
 #[test]
@@ -1029,36 +846,12 @@ fn a_snaps_dir_under_a_non_utf8_name_is_blocked() {
     assert_eq!(g.status, GuardStatus::Block);
 }
 
-/// A fake `snap` that writes its arguments to `out`. Returns `None` when
-/// the temp dir cannot run programs (mounted noexec).
-fn fake_snap(dir: &Path, out: &Path) -> Option<PathBuf> {
-    let script = dir.join("snap");
-    fs::write(
-        &script,
-        format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", out.display()),
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-    // Another test thread may still hold the script open across a fork.
-    for _ in 0..50 {
-        match std::process::Command::new(&script).arg("warm-up").status() {
-            Ok(_) => return Some(script),
-            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return None,
-            Err(e) => panic!("{e}"),
-        }
-    }
-    panic!("the fake snap never stopped being busy");
-}
-
 #[test]
 fn plan_and_apply_remove_one_revision_and_skip_it_once_reverted() {
     let (_t, b) = base();
     let (_bin, bin) = base();
     let out = bin.join("argv");
-    let Some(script) = fake_snap(&bin, &out) else {
+    let Some(script) = system::fake_tool("snap", &bin, &out) else {
         return;
     };
     populated(&b);
@@ -1170,11 +963,7 @@ fn plan_and_apply_remove_one_revision_and_skip_it_once_reverted() {
     };
     assert_eq!(plan_with(&other).items.len(), 1);
 
-    let idle = Processes {
-        procs: vec![],
-        unreadable: 0,
-        ..Processes::default()
-    };
+    let idle = Processes::default();
     let plan = plan_with(&idle);
     assert_eq!(plan.items.len(), 1, "{plan:?}");
     let planned = &plan.items[0];
@@ -1208,7 +997,7 @@ fn plan_and_apply_remove_one_revision_and_skip_it_once_reverted() {
     };
 
     // `snap revert firefox` since the plan: 9057 is active, 9137 disabled.
-    let mut reverted: serde_json::Value = serde_json::from_slice(&listing(&b)).unwrap();
+    let mut reverted: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
     for e in reverted["result"].as_array_mut().unwrap() {
         if e["name"] == "firefox" {
             let active = e["revision"] == "9057";
@@ -1245,22 +1034,7 @@ fn plan_and_apply_remove_one_revision_and_skip_it_once_reverted() {
         "{}",
         checks[0].item.detail
     );
-    let (_s, state) = base();
-    let mut audit = Audit::open(&state.join("audit.jsonl")).unwrap();
-    let env = Env {
-        host: "host".into(),
-        uid: 0,
-        now: || "2026-11-24T00:00:00Z".to_string(),
-        invocation: None,
-    };
-    apply::execute(
-        &plan,
-        &mut checks,
-        &mut audit,
-        &MountTable::default(),
-        &env,
-        &mut |_| {},
-    );
+    system::execute(&plan, &mut checks);
     assert_eq!(
         checks[0].item.outcome,
         ApplyOutcome::Removed,

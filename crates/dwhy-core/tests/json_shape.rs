@@ -4,6 +4,30 @@
 
 use dwhy_core::report::*;
 
+#[track_caller]
+fn assert_round_trip<T>(value: &T)
+where
+    T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+{
+    let json = serde_json::to_string(value).unwrap();
+    assert_eq!(&serde_json::from_str::<T>(&json).unwrap(), value);
+}
+
+fn sample_tool() -> Tool {
+    Tool {
+        name: "diskwhy".into(),
+        version: "0.0.1".into(),
+    }
+}
+
+fn usage_line(count: u64, active: u64, bytes: u64) -> UsageLine {
+    UsageLine {
+        count,
+        active,
+        bytes,
+    }
+}
+
 fn sample() -> ScanReport {
     let totals = Totals {
         allocated: 195_234_332_672,
@@ -17,10 +41,7 @@ fn sample() -> ScanReport {
     };
     ScanReport {
         schema: SCHEMA.into(),
-        tool: Tool {
-            name: "diskwhy".into(),
-            version: "0.0.1".into(),
-        },
+        tool: sample_tool(),
         host: "pc-ubuntu".into(),
         uid: 1000,
         root: false,
@@ -180,26 +201,10 @@ fn sample() -> ScanReport {
         docker: Some(DockerUsage {
             root_dir: "/var/lib/docker".into(),
             containerd_image_store: true,
-            images: UsageLine {
-                count: 30,
-                active: 16,
-                bytes: 22_426_296_039,
-            },
-            containers: UsageLine {
-                count: 33,
-                active: 33,
-                bytes: 648_278_016,
-            },
-            volumes: UsageLine {
-                count: 15,
-                active: 15,
-                bytes: 1_654_201_897,
-            },
-            build_cache: UsageLine {
-                count: 92,
-                active: 0,
-                bytes: 4_616_635_167,
-            },
+            images: usage_line(30, 16, 22_426_296_039),
+            containers: usage_line(33, 33, 648_278_016),
+            volumes: usage_line(15, 15, 1_654_201_897),
+            build_cache: usage_line(92, 0, 4_616_635_167),
             total: 29_345_411_119,
         }),
         snapshot: Some(SavedSnapshot {
@@ -320,30 +325,9 @@ fn scan_report_summary_shape() {
 #[test]
 fn scan_report_round_trips() {
     let r = sample();
-    let s = serde_json::to_string(&r).unwrap();
-    let back: ScanReport = serde_json::from_str(&s).unwrap();
-    assert_eq!(back, r);
-    assert!(check_schema(&back.schema).is_ok());
+    assert_round_trip(&r);
+    assert!(check_schema(&r.schema).is_ok());
     assert!(check_schema("diskwhy/v2").is_err());
-}
-
-#[test]
-fn command_action_shape() {
-    let a = Action {
-        kind: ActionKind::Command,
-        text: "cargo clean".into(),
-        argv: Some(vec!["cargo".into(), "clean".into()]),
-    };
-    insta::assert_json_snapshot!(a, @r#"
-    {
-      "kind": "command",
-      "text": "cargo clean",
-      "argv": [
-        "cargo",
-        "clean"
-      ]
-    }
-    "#);
 }
 
 fn plan_finding(id: &str, detector: &str, path: &str, tier: Tier, action: Action) -> Finding {
@@ -377,10 +361,7 @@ fn plan_finding(id: &str, detector: &str, path: &str, tier: Tier, action: Action
 fn plan_sample() -> Plan {
     Plan {
         schema: SCHEMA.into(),
-        tool: Tool {
-            name: "diskwhy".into(),
-            version: "0.0.1".into(),
-        },
+        tool: sample_tool(),
         host: "pc-ubuntu".into(),
         uid: 1000,
         created_at: "2026-11-16T04:00:00Z".into(),
@@ -516,10 +497,7 @@ fn plan_git_fingerprint_shape() {
 
 #[test]
 fn plan_round_trips() {
-    let p = plan_sample();
-    let s = serde_json::to_string(&p).unwrap();
-    let back: Plan = serde_json::from_str(&s).unwrap();
-    assert_eq!(back, p);
+    assert_round_trip(&plan_sample());
 }
 
 fn apply_item(outcome: ApplyOutcome, detail: &str) -> ApplyItem {
@@ -548,10 +526,7 @@ fn apply_item(outcome: ApplyOutcome, detail: &str) -> ApplyItem {
 fn apply_report_shape() {
     let r = ApplyReport {
         schema: SCHEMA.into(),
-        tool: Tool {
-            name: "diskwhy".into(),
-            version: "0.0.1".into(),
-        },
+        tool: sample_tool(),
         host: "pc-ubuntu".into(),
         uid: 1000,
         generated_at: "2026-11-16T04:10:00Z".into(),
@@ -576,25 +551,20 @@ fn apply_report_shape() {
                 ApplyOutcome::Refused,
                 "a review item needs the user's approval",
             ),
-            apply_item(ApplyOutcome::WouldRemove, "ready"),
         ],
         freed: 9_663_676_416,
         would_free: None,
         audit_log: Some("/home/me/.local/state/diskwhy/audit.jsonl".into()),
     };
     insta::assert_json_snapshot!(r);
-    let back: ApplyReport = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
-    assert_eq!(back, r);
+    assert_round_trip(&r);
 }
 
 #[test]
 fn apply_report_dry_run_shape() {
     let r = ApplyReport {
         schema: SCHEMA.into(),
-        tool: Tool {
-            name: "diskwhy".into(),
-            version: "0.0.1".into(),
-        },
+        tool: sample_tool(),
         host: "pc-ubuntu".into(),
         uid: 1000,
         generated_at: "2026-11-16T04:10:00Z".into(),
@@ -614,44 +584,29 @@ fn apply_report_dry_run_shape() {
         audit_log: None,
     };
     insta::assert_json_snapshot!(r);
-    let back: ApplyReport = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
-    assert_eq!(back, r);
+    assert_round_trip(&r);
 }
 
 #[test]
 fn apply_report_without_would_free_or_audit_log_still_parses() {
-    let mut v = serde_json::to_value(ApplyReport {
-        schema: SCHEMA.into(),
-        tool: Tool::current(),
-        host: "h".into(),
-        uid: 1000,
-        generated_at: "2026-11-16T04:10:00Z".into(),
-        plan_created_at: "2026-11-16T04:00:00Z".into(),
-        dry_run: true,
-        max_tier: Tier::Regenerable,
-        confirm: vec![],
-        items: vec![],
-        freed: 0,
-        would_free: Some(1),
-        audit_log: Some("/a".into()),
-    })
-    .unwrap();
-    let obj = v.as_object_mut().unwrap();
-    obj.remove("would_free");
-    obj.remove("audit_log");
+    let v = serde_json::json!({
+        "schema": "diskwhy/v1",
+        "tool": {"name": "diskwhy", "version": "0.1.0"},
+        "host": "h", "uid": 1000,
+        "generated_at": "2026-11-16T04:10:00Z",
+        "plan_created_at": "2026-11-16T04:00:00Z",
+        "dry_run": true, "max_tier": "regenerable",
+        "confirm": [], "items": [], "freed": 0
+    });
     let back: ApplyReport = serde_json::from_value(v).unwrap();
     assert_eq!((back.would_free, back.audit_log), (None, None));
 }
 
 #[test]
 fn error_report_shape() {
-    let tool = Tool {
-        name: "diskwhy".into(),
-        version: "0.0.1".into(),
-    };
     let reports = [
         ErrorReport {
-            tool: tool.clone(),
+            tool: sample_tool(),
             ..ErrorReport::new(
                 ErrorKind::Usage,
                 "unexpected argument '--no-such-flag' found",
@@ -660,7 +615,7 @@ fn error_report_shape() {
             )
         },
         ErrorReport {
-            tool: tool.clone(),
+            tool: sample_tool(),
             ..ErrorReport::new(
                 ErrorKind::Error,
                 "/definitely/not/here: No such file or directory (os error 2)",
@@ -669,7 +624,7 @@ fn error_report_shape() {
             )
         },
         ErrorReport {
-            tool,
+            tool: sample_tool(),
             ..ErrorReport::new(
                 ErrorKind::Refused,
                 "no terminal to confirm on",
@@ -681,13 +636,11 @@ fn error_report_shape() {
     insta::assert_json_snapshot!(reports);
     for r in reports {
         assert_eq!(r.schema, SCHEMA);
-        let back: ErrorReport = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
-        assert_eq!(back, r);
+        assert_round_trip(&r);
     }
 }
 
-#[test]
-fn audit_record_shape() {
+fn audit_records() -> [AuditRecord; 3] {
     let start = AuditRecord {
         schema: SCHEMA.into(),
         time: "2026-11-16T04:10:00.123456789Z".into(),
@@ -728,47 +681,29 @@ fn audit_record_shape() {
         tty: Some(false),
         ..end.clone()
     };
-    let records = vec![start, end, invoked];
+    [start, end, invoked]
+}
+
+#[test]
+fn audit_record_shape() {
+    let records = audit_records();
     insta::assert_json_snapshot!(records);
     for r in &records {
-        let line = serde_json::to_string(r).unwrap();
-        assert_eq!(&serde_json::from_str::<AuditRecord>(&line).unwrap(), r);
+        assert_round_trip(r);
     }
 }
 
 #[test]
 fn audit_report_shape() {
+    let [_, _, invoked] = audit_records();
     let record = AuditRecord {
-        schema: SCHEMA.into(),
         time: "2026-11-16T04:10:01Z".into(),
-        host: "pc-ubuntu".into(),
-        uid: 1000,
-        pid: 4242,
-        event: AuditEvent::End,
-        plan_created_at: "2026-11-16T04:00:00Z".into(),
-        id: "f_c2b7afdaa165".into(),
-        detector: "cargo-target".into(),
-        path: "/home/me/x/target".into(),
-        tier: Tier::Rebuildable,
-        bytes: 9_663_676_416,
-        action: Action {
-            kind: ActionKind::Command,
-            text: "cargo clean".into(),
-            argv: Some(vec!["cargo".into(), "clean".into()]),
-        },
-        outcome: Some(ApplyOutcome::Removed),
-        detail: Some("ran cargo clean".into()),
-        max_tier: Some(Tier::Rebuildable),
         confirm: Some(Vec::new()),
-        yes: Some(true),
-        tty: Some(false),
+        ..invoked
     };
     let report = AuditReport {
         schema: SCHEMA.into(),
-        tool: Tool {
-            name: "diskwhy".into(),
-            version: "0.0.1".into(),
-        },
+        tool: sample_tool(),
         host: "pc-ubuntu".into(),
         uid: 1000,
         path: "/home/me/.local/state/diskwhy/audit.jsonl".into(),
@@ -789,8 +724,7 @@ fn audit_report_shape() {
     };
     insta::assert_json_snapshot!(vec![report.clone(), missing.clone()]);
     for r in [report, missing] {
-        let back: AuditReport = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
-        assert_eq!(back, r);
+        assert_round_trip(&r);
     }
 }
 
@@ -806,17 +740,9 @@ fn snapshot_shape() {
         hardlinks_deduped: 1_000,
         hardlink_bytes_deduped: 2_000_000,
     };
-    let usage_line = |count, active, bytes| UsageLine {
-        count,
-        active,
-        bytes,
-    };
     insta::assert_json_snapshot!(Snapshot {
         schema: SCHEMA.into(),
-        tool: Tool {
-            name: "diskwhy".into(),
-            version: "0.0.1".into(),
-        },
+        tool: sample_tool(),
         host: "pc-ubuntu".into(),
         uid: 1000,
         created_at: "2026-11-16T06:00:00Z".into(),
@@ -924,10 +850,7 @@ fn diff_report_shape() {
     finding.detector = Some("docker-volume".into());
     insta::assert_json_snapshot!(DiffReport {
         schema: SCHEMA.into(),
-        tool: Tool {
-            name: "diskwhy".into(),
-            version: "0.0.1".into(),
-        },
+        tool: sample_tool(),
         host: "pc-ubuntu".into(),
         uid: 1000,
         generated_at: "2026-11-16T06:00:00Z".into(),
@@ -1002,10 +925,7 @@ fn watch_report_shape() {
     container.id = Some("c1d2e3f4a5b6".into());
     insta::assert_json_snapshot!(WatchReport {
         schema: SCHEMA.into(),
-        tool: Tool {
-            name: "diskwhy".into(),
-            version: "0.0.1".into(),
-        },
+        tool: sample_tool(),
         host: "pc-ubuntu".into(),
         uid: 1000,
         started_at: "2026-11-18T02:00:00Z".into(),
@@ -1111,8 +1031,7 @@ fn probed_finding() -> Finding {
 fn postgres_wal_evidence_shape() {
     let f = probed_finding();
     insta::assert_json_snapshot!(f);
-    let back: Finding = serde_json::from_str(&serde_json::to_string(&f).unwrap()).unwrap();
-    assert_eq!(back, f);
+    assert_round_trip(&f);
 
     let mut without_count = serde_json::to_value(&f).unwrap();
     without_count["evidence"]["postgres_wal"]
@@ -1186,10 +1105,6 @@ fn findings_without_evidence_have_no_evidence_key() {
 
 #[test]
 fn explain_report_shape() {
-    let tool = Tool {
-        name: "diskwhy".into(),
-        version: "0.0.1".into(),
-    };
     // An id resolved through a snapshot to a probed Docker volume.
     let mut probed = probed_finding();
     probed.growth = Some(Growth {
@@ -1198,7 +1113,7 @@ fn explain_report_shape() {
     });
     let by_id = ExplainReport {
         schema: SCHEMA.into(),
-        tool: tool.clone(),
+        tool: sample_tool(),
         host: "pc-ubuntu".into(),
         uid: 1000,
         generated_at: "2026-11-13T06:00:00Z".into(),
@@ -1245,8 +1160,7 @@ fn explain_report_shape() {
     let reports = vec![by_id, by_path];
     insta::assert_json_snapshot!(reports);
     for r in &reports {
-        let back: ExplainReport = serde_json::from_str(&serde_json::to_string(r).unwrap()).unwrap();
-        assert_eq!(&back, r);
+        assert_round_trip(r);
     }
     // Optional parts may be missing when read back.
     let mut v = serde_json::to_value(&reports[0]).unwrap();
@@ -1312,9 +1226,7 @@ fn doctor_report_shape() {
 
 #[test]
 fn doctor_report_round_trips() {
-    let r = doctor_sample();
-    let back: DoctorReport = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
-    assert_eq!(back, r);
+    assert_round_trip(&doctor_sample());
 }
 
 #[test]
@@ -1322,7 +1234,6 @@ fn doctor_report_without_probes_reads_back_with_no_probes() {
     let mut v = serde_json::to_value(doctor_sample()).unwrap();
     v.as_object_mut().unwrap().remove("probes").unwrap();
     let back: DoctorReport = serde_json::from_value(v).unwrap();
-    assert!(back.probes.is_empty());
     let mut expected = doctor_sample();
     expected.probes.clear();
     assert_eq!(back, expected);

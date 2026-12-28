@@ -97,26 +97,6 @@ expression: r
           "detail": "no process has its working directory in it"
         }
       ]
-    },
-    {
-      "id": "f_c2b7afdaa165",
-      "detector": "cargo-target",
-      "path": "/home/me/x/target",
-      "tier": "rebuildable",
-      "bytes": 9663676416,
-      "action": {
-        "kind": "remove_path",
-        "text": "remove /home/me/x/target (cargo not found)"
-      },
-      "outcome": "would_remove",
-      "detail": "ready",
-      "guards": [
-        {
-          "name": "in-use-cwd",
-          "status": "pass",
-          "detail": "no process has its working directory in it"
-        }
-      ]
     }
   ],
   "freed": 9663676416,

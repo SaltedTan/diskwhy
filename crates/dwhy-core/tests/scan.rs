@@ -1,6 +1,9 @@
 //! Scanner behaviour on temp-dir fixtures. Nothing outside the fixtures is
 //! modified; the `/dev` test only reads.
 
+pub mod common;
+
+use common::system::{Chmod, allocated as alloc, running_as_root};
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -29,14 +32,6 @@ fn run(roots: &[&Path], opts: &ScanOptions) -> ScanResult {
 /// Writes `len` bytes of real (non-sparse) data.
 fn write_file(p: &Path, len: usize) {
     fs::write(p, vec![0xa5u8; len]).unwrap();
-}
-
-fn alloc(p: &Path) -> u64 {
-    fs::symlink_metadata(p).unwrap().blocks() * 512
-}
-
-fn running_as_root() -> bool {
-    rustix::process::geteuid().is_root()
 }
 
 #[test]
@@ -438,14 +433,6 @@ fn symlinks_are_never_followed() {
     assert_eq!(res.roots[0].path, root.join("to_dir"));
 }
 
-/// Restores permissions so the temp dir can be cleaned up even if a test fails.
-struct Chmod(PathBuf, u32);
-impl Drop for Chmod {
-    fn drop(&mut self) {
-        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
-    }
-}
-
 #[test]
 fn unreadable_directories_are_recorded() {
     if running_as_root() {
@@ -589,8 +576,7 @@ fn env(root: bool) -> ReportEnv {
 
 /// A fake mount table in which `root` is a filesystem's mount point.
 fn table_with_mount_at(root: &Path) -> MountTable {
-    let dev = fs::metadata(root).unwrap().dev();
-    let (ma, mi) = (rustix::fs::major(dev), rustix::fs::minor(dev));
+    let (ma, mi) = dev_of(root);
     MountTable::parse(&format!(
         "1 0 {ma}:{mi} / {} rw shared:1 - ext4 /dev/fake rw\n",
         root.display()
@@ -603,13 +589,7 @@ fn unaccounted_is_df_used_minus_scanned_when_root_is_the_mount() {
     let r = fs::canonicalize(t.path()).unwrap();
     write_file(&r.join("f"), 100 << 10);
     let mounts = table_with_mount_at(&r);
-    let res = scan::scan(
-        std::slice::from_ref(&r),
-        &opts(),
-        &mounts,
-        &Progress::default(),
-    )
-    .unwrap();
+    let res = scan_with(std::slice::from_ref(&r), &mounts, true);
     let scanned = res.totals().allocated;
     let gib = 1u64 << 30;
     let stats = |_: &Path| {
@@ -660,7 +640,7 @@ fn unaccounted_is_absent_for_a_subtree() {
     let r = fs::canonicalize(t.path()).unwrap();
     fs::create_dir(r.join("sub")).unwrap();
     let mounts = table_with_mount_at(&r);
-    let res = scan::scan(&[r.join("sub")], &opts(), &mounts, &Progress::default()).unwrap();
+    let res = scan_with(&[r.join("sub")], &mounts, true);
     let stats = |_: &Path| {
         Some(FsStats {
             size: 100 << 30,
@@ -688,13 +668,7 @@ fn unreadable_dirs_become_hints() {
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
     let _g = Chmod(locked.clone(), 0o755);
     let mounts = table_with_mount_at(&r);
-    let res = scan::scan(
-        std::slice::from_ref(&r),
-        &opts(),
-        &mounts,
-        &Progress::default(),
-    )
-    .unwrap();
+    let res = scan_with(std::slice::from_ref(&r), &mounts, true);
     let stats = |_: &Path| {
         Some(FsStats {
             size: 10 << 30,
@@ -856,6 +830,17 @@ fn crossed_subdirectory_bind_mount_is_not_full_coverage() {
     }
 }
 
+#[track_caller]
+fn assert_full_coverage(res: &ScanResult, mounts: &MountTable, scanned: u64) {
+    let gib = 1u64 << 30;
+    let rep = account::build_scan_report(res, mounts, &env(false), &stats_used(scanned + 5 * gib));
+    assert_eq!(rep.fs.len(), 1, "{:?}", rep.fs);
+    let f = &rep.fs[0];
+    assert!(f.full_coverage);
+    assert_eq!(f.scanned, scanned);
+    assert_eq!(f.unaccounted, Some(5 * gib));
+}
+
 #[test]
 fn root_hidden_from_the_whole_filesystem_root_is_counted_too() {
     // btrfs top level at `r`, its subvolume `home` mounted over its own
@@ -878,14 +863,7 @@ fn root_hidden_from_the_whole_filesystem_root_is_counted_too() {
         .iter()
         .map(|p| alloc(&r.join(p)))
         .sum();
-    let gib = 1u64 << 30;
-    let rep =
-        account::build_scan_report(&res, &mounts, &env(false), &stats_used(scanned + 5 * gib));
-    assert_eq!(rep.fs.len(), 1, "{:?}", rep.fs);
-    let f = &rep.fs[0];
-    assert!(f.full_coverage);
-    assert_eq!(f.scanned, scanned);
-    assert_eq!(f.unaccounted, Some(5 * gib));
+    assert_full_coverage(&res, &mounts, scanned);
 }
 
 #[test]
@@ -922,14 +900,7 @@ fn roots_showing_the_same_hidden_part_are_counted_once() {
         .iter()
         .map(|p| alloc(&r.join(p)))
         .sum();
-    let gib = 1u64 << 30;
-    let rep =
-        account::build_scan_report(&res, &mounts, &env(false), &stats_used(scanned + 5 * gib));
-    assert_eq!(rep.fs.len(), 1, "{:?}", rep.fs);
-    let f = &rep.fs[0];
-    assert!(f.full_coverage);
-    assert_eq!(f.scanned, scanned);
-    assert_eq!(f.unaccounted, Some(5 * gib));
+    assert_full_coverage(&res, &mounts, scanned);
 }
 
 #[test]
@@ -959,14 +930,7 @@ fn root_hidden_inside_another_hidden_root_is_counted_too() {
         .iter()
         .map(|p| alloc(&r.join(p)))
         .sum();
-    let gib = 1u64 << 30;
-    let rep =
-        account::build_scan_report(&res, &mounts, &env(false), &stats_used(scanned + 5 * gib));
-    assert_eq!(rep.fs.len(), 1, "{:?}", rep.fs);
-    let f = &rep.fs[0];
-    assert!(f.full_coverage);
-    assert_eq!(f.scanned, scanned);
-    assert_eq!(f.unaccounted, Some(5 * gib));
+    assert_full_coverage(&res, &mounts, scanned);
 }
 
 #[test]
@@ -993,14 +957,7 @@ fn root_the_whole_filesystem_root_reaches_elsewhere_is_not_counted_twice() {
         .iter()
         .map(|p| alloc(&r.join(p)))
         .sum();
-    let gib = 1u64 << 30;
-    let rep =
-        account::build_scan_report(&res, &mounts, &env(false), &stats_used(scanned + 5 * gib));
-    assert_eq!(rep.fs.len(), 1, "{:?}", rep.fs);
-    let f = &rep.fs[0];
-    assert!(f.full_coverage);
-    assert_eq!(f.scanned, scanned);
-    assert_eq!(f.unaccounted, Some(5 * gib));
+    assert_full_coverage(&res, &mounts, scanned);
 }
 
 #[test]
