@@ -69,7 +69,7 @@ pub(crate) fn run_bytes(git: Git<'_>, dir: &Path, args: &[&str]) -> Result<Vec<u
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cancel::tests::{gone, read_pid, sleeper, within};
+    use crate::cancel::tests::{gone, read_pid, sleeper, within, write_script};
     use std::time::{Duration, Instant};
 
     #[test]
@@ -102,16 +102,13 @@ mod tests {
 
     #[test]
     fn a_cancelled_token_runs_no_git() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("ran");
         let script = dir.path().join("git");
-        std::fs::write(
+        write_script(
             &script,
-            format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+            &format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        );
         let cancel = Cancel::default();
         cancel.cancel();
         let git = Git {

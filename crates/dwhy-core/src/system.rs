@@ -37,16 +37,17 @@ pub fn create_new_file_nofollow(path: &Path) -> io::Result<fs::File> {
 /// ignored, as the XDG spec says; a relative or empty `HOME` gives `None`,
 /// so state never lands under the current directory.
 pub fn state_dir() -> Option<PathBuf> {
-    let state = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .map(|h| h.join(".local/state"))
-        })?;
-    Some(state.join("diskwhy"))
+    xdg_dir("XDG_STATE_HOME", ".local/state")
+}
+
+fn xdg_dir(key: &str, fallback: &str) -> Option<PathBuf> {
+    let absolute = |var: &str| {
+        std::env::var_os(var)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    let base = absolute(key).or_else(|| absolute("HOME").map(|home| home.join(fallback)))?;
+    Some(base.join("diskwhy"))
 }
 
 /// diskwhy's config: `$XDG_CONFIG_HOME/diskwhy`, else
@@ -54,16 +55,7 @@ pub fn state_dir() -> Option<PathBuf> {
 /// ignored, and a relative or empty `HOME` gives `None`, as in
 /// [`state_dir`].
 pub fn config_dir() -> Option<PathBuf> {
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .map(|h| h.join(".config"))
-        })?;
-    Some(config.join("diskwhy"))
+    xdg_dir("XDG_CONFIG_HOME", ".config")
 }
 
 pub fn now_rfc3339() -> String {

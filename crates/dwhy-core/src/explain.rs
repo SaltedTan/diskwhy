@@ -731,9 +731,8 @@ pub fn docker_selection(only: Option<&[String]>) -> Vec<String> {
     selection(only, |needs| needs == Needs::Docker)
 }
 
-/// `--detectors` for a filesystem path: every detector but Docker's,
-/// limited to `only` when given. Docker detectors never claim a filesystem
-/// path, so the daemon is not asked.
+/// Filesystem detectors restricted to `only` when given. This excludes
+/// Docker pseudo-paths but includes `docker-logs`, which inspects files.
 pub fn filesystem_selection(only: Option<&[String]>) -> Vec<String> {
     selection(only, |needs| needs != Needs::Docker)
 }
@@ -864,33 +863,13 @@ pub fn detector_gap(runs: &[DetectorRun], only: Option<&[String]>, name: &str) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::report::{Action, ActionKind, Recovery, Tier};
+    use crate::detect::tests::f;
+    use std::os::unix::fs::PermissionsExt;
 
-    fn f(det: &str, path: &str, bytes: u64) -> Finding {
-        Finding {
-            snap_type: None,
-            file_identity: None,
-            id: crate::detect::finding_id(det, path),
-            detector: det.into(),
-            probe: None,
-            evidence: None,
-            path: path.into(),
-            bytes,
-            nested_bytes: None,
-            last_modified: None,
-            growth: None,
-            tier: Tier::Rebuildable,
-            reason: String::new(),
-            guards: vec![],
-            action: Action {
-                kind: ActionKind::RemovePath,
-                text: String::new(),
-                argv: None,
-            },
-            recovery: Recovery {
-                cost: String::new(),
-                how: None,
-            },
+    struct Restore(PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
         }
     }
 
@@ -1009,15 +988,8 @@ mod tests {
 
     #[test]
     fn falls_back_with_a_note_when_the_context_root_cannot_be_walked() {
-        use std::os::unix::fs::PermissionsExt;
         if crate::system::euid() == 0 {
             return;
-        }
-        struct Restore(PathBuf);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
-            }
         }
         let t = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(t.path()).unwrap();
@@ -1086,15 +1058,8 @@ mod tests {
 
     #[test]
     fn walks_the_path_itself_when_its_parent_cannot_be_opened() {
-        use std::os::unix::fs::PermissionsExt;
         if crate::system::euid() == 0 {
             return;
-        }
-        struct Restore(PathBuf);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
-            }
         }
         let t = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(t.path()).unwrap();

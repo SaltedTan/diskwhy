@@ -148,12 +148,7 @@ impl Detector for Trash {
             let path_s = dir.to_string_lossy().into_owned();
 
             let mut reason = format!("Trash {} ({}", dir.display(), human(bytes));
-            if n.shared > 0 {
-                reason.push_str(&format!(
-                    "; {} more is hardlinked elsewhere and is not freed",
-                    human(n.shared)
-                ));
-            }
+            super::note_hardlinks(&mut reason, n.shared);
             reason.push(')');
             let (oldest, newest) = (dates.iter().min(), dates.iter().max());
             match (oldest, newest) {

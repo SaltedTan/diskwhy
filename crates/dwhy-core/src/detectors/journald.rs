@@ -45,8 +45,9 @@ use std::path::PathBuf;
 
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, RawDir, Stat};
 
-use crate::detect::{Candidate, DetectContext, Detector, age, finding_id, rfc3339, shell_quote};
-use crate::report::{Action, ActionKind, Finding, Recovery, Tier};
+use crate::detect::{Candidate, DetectContext, Detector, age, finding_id, rfc3339};
+use crate::report::{Finding, Recovery, Tier};
+use crate::scan::{mtime, nlink};
 use crate::tree::{ScanTree, TreeNode};
 use crate::units::human;
 
@@ -181,15 +182,7 @@ impl Detector for Journald {
             tier: Tier::Review,
             reason,
             guards: Vec::new(),
-            action: Action {
-                kind: ActionKind::Command,
-                text: argv
-                    .iter()
-                    .map(|a| shell_quote(a))
-                    .collect::<Vec<_>>()
-                    .join(" "),
-                argv: Some(argv),
-            },
+            action: super::command_action(argv),
             recovery: Recovery {
                 cost: format!(
                     "vacuuming removes whole archived journal files started over {days} days ago, newer entries in them included, and they cannot be recovered; active journals stay"
@@ -216,10 +209,7 @@ impl Journald {
         let dev = node.dev;
         let mut inodes: HashMap<(u64, u64), Inode> = HashMap::new();
         let top = entries(&root, dev);
-        let files = top
-            .iter()
-            .filter(|(_, st)| FileType::from_raw_mode(st.st_mode) == FileType::RegularFile);
-        note_dir(&mut inodes, files, cutoff);
+        note_dir(&mut inodes, &top, cutoff);
         for (name, st) in &top {
             // Regular files are noted above. Symlinks are never followed;
             // anything else is not a journal.
@@ -241,10 +231,7 @@ impl Journald {
                     continue;
                 }
                 let sub = entries(&sub, dev);
-                let files = sub
-                    .iter()
-                    .filter(|(_, st)| FileType::from_raw_mode(st.st_mode) == FileType::RegularFile);
-                note_dir(&mut inodes, files, cutoff);
+                note_dir(&mut inodes, &sub, cutoff);
             }
         }
         let mut t = Tally::default();
@@ -348,16 +335,15 @@ fn vacuum_sort(v: &mut [Archived]) {
     v.copy_from_slice(&merged);
 }
 
-/// Records the journal files among one directory's regular `files`. Its
+/// Records the journal files among one directory's entries. Its
 /// archived ones are old, as `journalctl --vacuum-time` removes them, up to
 /// the first in vacuum order that is not; the rest stay.
-fn note_dir<'a>(
-    inodes: &mut HashMap<(u64, u64), Inode>,
-    files: impl Iterator<Item = &'a (Vec<u8>, Stat)>,
-    cutoff: i64,
-) {
+fn note_dir(inodes: &mut HashMap<(u64, u64), Inode>, entries: &[(Vec<u8>, Stat)], cutoff: i64) {
     let mut archived: Vec<Archived> = Vec::new();
-    for (name, st) in files {
+    for (name, st) in entries {
+        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+            continue;
+        }
         if let Some(a) = archived_journal(name) {
             archived.push(Archived {
                 name,
@@ -453,18 +439,6 @@ fn vacuum_time(st: &Stat, head: u64) -> u64 {
     .filter(|&(s, _)| s > 0)
     .map(|(s, ns)| s as u64 * 1_000_000 + ns / 1_000)
     .fold(head, u64::min)
-}
-
-/// mtime in seconds; `st_mtime` is narrower than i64 on 32-bit targets.
-#[allow(clippy::unnecessary_cast)]
-fn mtime(st: &Stat) -> i64 {
-    st.st_mtime as i64
-}
-
-/// Link count; `st_nlink` is narrower than u64 on some targets.
-#[allow(clippy::unnecessary_cast)]
-fn nlink(st: &Stat) -> u64 {
-    st.st_nlink as u64
 }
 
 #[cfg(test)]

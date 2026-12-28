@@ -988,20 +988,7 @@ impl RepoState {
             git_dir
         };
         // One call for the changes, the branch and whether HEAD exists.
-        let mut args = no_filters(git, dir)?;
-        args.extend(
-            [
-                "status",
-                "--porcelain=v2",
-                "--branch",
-                "-z",
-                "--untracked-files=normal",
-                "--ignore-submodules=dirty",
-            ]
-            .map(String::from),
-        );
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let status = crate::gitcmd::run(git, dir, &args)?;
+        let status = git_status(git, dir)?;
         let mut dirty = 0;
         let mut branch = None;
         let mut has_head = true;
@@ -1069,12 +1056,7 @@ impl RepoState {
     }
 }
 
-/// The commit id of HEAD (`"unborn"` before the first commit) and the
-/// entries of `git status --porcelain=v2 -z` with untracked files, for a
-/// plan's fingerprint of the work tree `dir`. The branch headers are left
-/// out: ahead/behind counts change with every fetch. Runs no filter driver
-/// or fsmonitor, like the guards.
-pub(crate) fn work_tree_state(git: Git<'_>, dir: &Path) -> Result<(String, String), String> {
+fn git_status(git: Git<'_>, dir: &Path) -> Result<String, String> {
     let mut args = no_filters(git, dir)?;
     args.extend(
         [
@@ -1088,7 +1070,16 @@ pub(crate) fn work_tree_state(git: Git<'_>, dir: &Path) -> Result<(String, Strin
         .map(String::from),
     );
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let status = crate::gitcmd::run(git, dir, &args)?;
+    crate::gitcmd::run(git, dir, &args)
+}
+
+/// The commit id of HEAD (`"unborn"` before the first commit) and the
+/// entries of `git status --porcelain=v2 -z` with untracked files, for a
+/// plan's fingerprint of the work tree `dir`. The branch headers are left
+/// out: ahead/behind counts change with every fetch. Runs no filter driver
+/// or fsmonitor, like the guards.
+pub(crate) fn work_tree_state(git: Git<'_>, dir: &Path) -> Result<(String, String), String> {
+    let status = git_status(git, dir)?;
     let mut head = None;
     let mut entries = String::new();
     for entry in status.split('\0') {
@@ -1413,25 +1404,16 @@ fn container_mount(volume: &str, ctx: &DetectContext) -> GuardResult {
             };
         }
     };
-    let users: Vec<(String, bool)> = snap
-        .containers()
-        .iter()
-        .filter(|c| {
-            c.mounts
+    let users = crate::detectors::volume_users(&snap, volume);
+    let who = || {
+        list(
+            &users
                 .iter()
-                .any(|m| m.kind == "volume" && m.name == volume)
-        })
-        .map(|c| {
-            let name = c
-                .names
-                .first()
-                .map(|n| n.trim_start_matches('/').to_string())
-                .unwrap_or_else(|| c.id.chars().take(12).collect());
-            (format!("{name} ({})", c.state), c.state == "running")
-        })
-        .collect();
-    let who = || list(&users.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>());
-    if users.iter().any(|(_, running)| *running) {
+                .map(|(name, state)| format!("{name} ({state})"))
+                .collect::<Vec<_>>(),
+        )
+    };
+    if users.iter().any(|(_, state)| *state == "running") {
         GuardResult {
             name: "container-mount".into(),
             status: GuardStatus::Block,

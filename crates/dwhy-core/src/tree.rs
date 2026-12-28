@@ -236,6 +236,34 @@ pub(crate) fn name_in<'a>(names: &'a [u8], node: &TreeNode) -> &'a OsStr {
     OsStr::from_bytes(&names[start..start + node.name_len as usize])
 }
 
+/// Writes the path of entry `file` in directory `node` into `buf` (just the
+/// node's path when `file` is empty), as [`ScanTree::path`] plus a join
+/// would build it. `chain` is scratch space.
+pub(crate) fn fill_path(
+    nodes: &[TreeNode],
+    names: &[u8],
+    mut node: NodeId,
+    file: &[u8],
+    buf: &mut PathBuf,
+    chain: &mut Vec<NodeId>,
+) {
+    buf.as_mut_os_string().clear();
+    chain.clear();
+    loop {
+        chain.push(node);
+        match nodes[node as usize].parent {
+            NO_PARENT => break,
+            p => node = p,
+        }
+    }
+    for &n in chain.iter().rev() {
+        buf.push(name_in(names, &nodes[n as usize]));
+    }
+    if !file.is_empty() {
+        buf.push(OsStr::from_bytes(file));
+    }
+}
+
 impl ScanTree {
     /// Builds the child index. `nodes` must have every child after its
     /// parent; their names are in `names`.
@@ -335,19 +363,16 @@ impl ScanTree {
             .map(|i| kids[i])
     }
 
-    pub fn path(&self, mut id: NodeId) -> PathBuf {
-        let mut parts: Vec<&OsStr> = Vec::new();
-        loop {
-            parts.push(self.name(id));
-            match self.parent(id) {
-                None => break,
-                Some(p) => id = p,
-            }
-        }
+    pub fn path(&self, id: NodeId) -> PathBuf {
         let mut path = PathBuf::new();
-        for part in parts.into_iter().rev() {
-            path.push(part);
-        }
+        fill_path(
+            &self.nodes,
+            &self.names,
+            id,
+            b"",
+            &mut path,
+            &mut Vec::new(),
+        );
         path
     }
 

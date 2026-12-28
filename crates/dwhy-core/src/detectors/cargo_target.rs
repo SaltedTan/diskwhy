@@ -68,15 +68,7 @@ impl Detector for CargoTarget {
                         "--target-dir".into(),
                         path_s.clone(),
                     ];
-                    Action {
-                        kind: ActionKind::Command,
-                        text: argv
-                            .iter()
-                            .map(|a| shell_quote(a))
-                            .collect::<Vec<_>>()
-                            .join(" "),
-                        argv: Some(argv),
-                    }
+                    super::command_action(argv)
                 }
                 None => Action {
                     kind: ActionKind::RemovePath,

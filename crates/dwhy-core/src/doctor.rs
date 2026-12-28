@@ -83,12 +83,12 @@ fn off_path_candidates(name: &str) -> Vec<PathBuf> {
     let home = env::var_os("HOME").map(PathBuf::from);
     let mut v = Vec::new();
     match name {
-        "cargo" => {
+        "cargo" | "rustup" => {
             if let Some(ch) = env::var_os("CARGO_HOME") {
-                v.push(PathBuf::from(ch).join("bin/cargo"));
+                v.push(PathBuf::from(ch).join("bin").join(name));
             }
             if let Some(h) = &home {
-                v.push(h.join(".cargo/bin/cargo"));
+                v.push(h.join(".cargo/bin").join(name));
             }
         }
         "go" => {
@@ -96,14 +96,6 @@ fn off_path_candidates(name: &str) -> Vec<PathBuf> {
             if let Some(h) = &home {
                 v.push(h.join(".local/go/bin/go"));
                 v.push(h.join("go/bin/go"));
-            }
-        }
-        "rustup" => {
-            if let Some(ch) = env::var_os("CARGO_HOME") {
-                v.push(PathBuf::from(ch).join("bin/rustup"));
-            }
-            if let Some(h) = &home {
-                v.push(h.join(".cargo/bin/rustup"));
             }
         }
         "pyenv" => {

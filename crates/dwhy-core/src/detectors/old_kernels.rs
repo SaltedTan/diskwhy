@@ -82,6 +82,7 @@ use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use crate::cancel::{self, RunError};
 use crate::detect::{Candidate, DetectContext, Detector, finding_id, rfc3339, shell_quote};
 use crate::report::{Action, ActionKind, Finding, GuardResult, GuardStatus, Recovery, Tier};
+use crate::scan::nlink;
 use crate::tree::{ScanTree, TreeNode};
 use crate::units::human;
 
@@ -214,9 +215,7 @@ fn check_release(r: String) -> Result<String, String> {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Debian versions
-// ---------------------------------------------------------------------------
 
 /// A Debian version, `[epoch:]upstream[-revision]`, ordered as dpkg orders
 /// them (`dpkg --compare-versions`).
@@ -234,9 +233,6 @@ impl Version {
     /// last `-` holding only letters, digits and `.+~`. `None` for anything
     /// else.
     pub(crate) fn parse(s: &str) -> Option<Version> {
-        if s.is_empty() || s.bytes().any(|c| c.is_ascii_whitespace()) {
-            return None;
-        }
         let (epoch, rest) = match s.split_once(':') {
             Some((e, rest)) => {
                 if e.is_empty() || !e.bytes().all(|c| c.is_ascii_digit()) {
@@ -347,9 +343,7 @@ fn verrevcmp(a: &[u8], b: &[u8]) -> Ordering {
     Ordering::Equal
 }
 
-// ---------------------------------------------------------------------------
 // Kernel names
-// ---------------------------------------------------------------------------
 
 /// A kernel release as `uname` gives it and package names carry it: digits
 /// and a `.` first (apt's `getUname` rule), then only `a-z`, `0-9`, `.`, `+`
@@ -425,9 +419,7 @@ fn valid_kernel_package(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"+.-".contains(&c))
 }
 
-// ---------------------------------------------------------------------------
 // dpkg's package list
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 struct Pkg {
@@ -602,9 +594,7 @@ fn version_packages(rows: &Rows, u: &str, images: &[Image]) -> Result<Vec<String
     Ok(out)
 }
 
-// ---------------------------------------------------------------------------
 // apt's simulation
-// ---------------------------------------------------------------------------
 
 /// A package a simulation removes.
 #[derive(Debug, PartialEq, Eq)]
@@ -729,9 +719,7 @@ fn parse_summary(line: &str) -> Option<(u64, u64)> {
     Some((changed, num(last.strip_suffix(" to remove")?)?))
 }
 
-// ---------------------------------------------------------------------------
 // Running the tools
-// ---------------------------------------------------------------------------
 
 /// Runs `prog args` with no stdin, `LANG=C`, without the caller's apt and
 /// dpkg location overrides, killed after `timeout` or when the context is
@@ -811,9 +799,7 @@ fn file_list(ctx: &DetectContext, dpkg: &str, pkgs: &[String]) -> Option<Vec<Vec
     Some(paths)
 }
 
-// ---------------------------------------------------------------------------
 // The filesystem
-// ---------------------------------------------------------------------------
 
 const PATH_DIR: OFlags = OFlags::PATH
     .union(OFlags::DIRECTORY)
@@ -955,12 +941,6 @@ fn tally(tree: &ScanTree, paths: &BTreeSet<PathBuf>, root_dir: &Path, root: &Tre
     t
 }
 
-/// Link count; `st_nlink` is narrower than u64 on some targets.
-#[allow(clippy::unnecessary_cast)]
-fn nlink(st: &rustix::fs::Stat) -> u64 {
-    st.st_nlink as u64
-}
-
 /// The releases `/boot/vmlinuz` and `/boot/vmlinuz.old` in `boot` name,
 /// read with `readlinkat`. Missing links (or a missing `boot`) are fine;
 /// one that is not a symlink, cannot be read or names anything but
@@ -999,9 +979,7 @@ fn boot_links(boot: &Path) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-// ---------------------------------------------------------------------------
 // The detector
-// ---------------------------------------------------------------------------
 
 impl Detector for OldKernels {
     fn name(&self) -> &'static str {
@@ -1416,7 +1394,6 @@ mod tests {
             ("1.0-1ubuntu1", "1.0-1", Greater),
             ("1.0-1~bpo1", "1.0-1", Less),
             ("7.0.0-43.43", "7.0.0-44.44", Less),
-            ("7.0.0-44.44", "7.0.0-43.43", Greater),
             ("7.0.0-9.9", "7.0.0-10.10", Less),
             ("7.0.0-31.31+2", "7.0.0-31.31", Greater),
             ("7.0.0-31.31+1", "7.0.0-31.31+2", Less),

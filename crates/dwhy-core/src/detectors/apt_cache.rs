@@ -44,17 +44,14 @@
 //! (`in-use-cwd`, `in-use-open`) apply; the git guards do not.
 
 use std::collections::HashMap;
-use std::ffi::OsStr;
-use std::mem::MaybeUninit;
-use std::os::fd::OwnedFd;
-use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
-use rustix::fs::{AtFlags, FileType, Mode, OFlags, RawDir, Stat};
-use rustix::io::Errno;
+use rustix::fs::{Mode, Stat};
 
-use crate::detect::{Candidate, DetectContext, Detector, age, finding_id, rfc3339, shell_quote};
-use crate::report::{Action, ActionKind, Finding, Recovery, Tier};
+use super::dir::{DIR_FLAGS, entries, is_regular, subdir};
+use crate::detect::{Candidate, DetectContext, Detector, age, finding_id, rfc3339};
+use crate::report::{Finding, Recovery, Tier};
+use crate::scan::{mtime, nlink};
 use crate::tree::{ScanTree, TreeNode};
 use crate::units::human;
 
@@ -127,8 +124,7 @@ impl Detector for AptCache {
             return Ok(Vec::new());
         };
         let bytes = tally.reclaimable_bytes.min(node.freeable());
-        let reclaimable_files = tally.package_files + tally.cache_files;
-        if reclaimable_files == 0 || bytes < MIN_BYTES {
+        if bytes < MIN_BYTES {
             return Ok(Vec::new());
         }
 
@@ -194,15 +190,7 @@ impl Detector for AptCache {
             tier: Tier::Regenerable,
             reason,
             guards: Vec::new(),
-            action: Action {
-                kind: ActionKind::Command,
-                text: argv
-                    .iter()
-                    .map(|a| shell_quote(a))
-                    .collect::<Vec<_>>()
-                    .join(" "),
-                argv: Some(argv),
-            },
+            action: super::command_action(argv),
             recovery: Recovery {
                 cost: "apt rebuilds its binary package cache automatically and re-downloads packages if reinstalled".into(),
                 how: None,
@@ -230,8 +218,8 @@ impl AptCache {
                 inode(&mut inodes, &st).cache_names += 1;
             }
         }
-        if let Some(archives) = subdir(&root, b"archives", dev)? {
-            let partial = subdir(&archives, b"partial", dev)?;
+        if let Some((archives, _)) = subdir(&root, b"archives", dev)? {
+            let partial = subdir(&archives, b"partial", dev)?.map(|(fd, _)| fd);
             for dir in std::iter::once(&archives).chain(partial.as_ref()) {
                 for (name, st) in entries(dir, dev)? {
                     if is_regular(&st) && !KEPT.contains(&name.as_slice()) {
@@ -254,57 +242,6 @@ impl AptCache {
         }
         Some(t)
     }
-}
-
-const DIR_FLAGS: OFlags = OFlags::RDONLY
-    .union(OFlags::DIRECTORY)
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::CLOEXEC);
-
-/// The directory `name` in `dir`: `Some(None)` when there is none,
-/// `None` when it is there but is a symlink, not a directory, on another
-/// device than `dev`, cannot be opened, or is not the inode just stat'ed.
-fn subdir(dir: &OwnedFd, name: &[u8], dev: u64) -> Option<Option<OwnedFd>> {
-    let name = OsStr::from_bytes(name);
-    let st = match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(st) => st,
-        Err(Errno::NOENT) => return Some(None),
-        Err(_) => return None,
-    };
-    if FileType::from_raw_mode(st.st_mode) != FileType::Directory || st.st_dev != dev {
-        return None;
-    }
-    let fd = rustix::fs::openat(dir, name, DIR_FLAGS, Mode::empty()).ok()?;
-    let fst = rustix::fs::fstat(&fd).ok()?;
-    ((fst.st_dev, fst.st_ino) == (st.st_dev, st.st_ino)).then_some(Some(fd))
-}
-
-/// The entries of `dir` on device `dev`, `fstatat`ed without following
-/// symlinks; entries gone before the stat are left out. `None` when the
-/// directory cannot be read to the end.
-fn entries(dir: &OwnedFd, dev: u64) -> Option<Vec<(Vec<u8>, Stat)>> {
-    let mut names: Vec<Vec<u8>> = Vec::new();
-    let mut buf = vec![MaybeUninit::<u8>::uninit(); 16 << 10];
-    let mut raw = RawDir::new(dir, &mut buf);
-    while let Some(ent) = raw.next() {
-        let n = ent.ok()?.file_name().to_bytes().to_vec();
-        if n != b"." && n != b".." {
-            names.push(n);
-        }
-    }
-    let mut out = Vec::with_capacity(names.len());
-    for n in names {
-        match rustix::fs::statat(dir, OsStr::from_bytes(&n), AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(st) if st.st_dev == dev => out.push((n, st)),
-            Ok(_) | Err(Errno::NOENT) => {}
-            Err(_) => return None,
-        }
-    }
-    Some(out)
-}
-
-fn is_regular(st: &Stat) -> bool {
-    FileType::from_raw_mode(st.st_mode) == FileType::RegularFile
 }
 
 /// Whether `apt-get clean` (`pkgCacheFile::RemoveCaches`) removes the
@@ -331,18 +268,6 @@ fn inode<'a>(inodes: &'a mut HashMap<(u64, u64), Inode>, st: &Stat) -> &'a mut I
         package_names: 0,
         cache_names: 0,
     })
-}
-
-/// mtime in seconds; `st_mtime` is narrower than i64 on 32-bit targets.
-#[allow(clippy::unnecessary_cast)]
-fn mtime(st: &Stat) -> i64 {
-    st.st_mtime as i64
-}
-
-/// Link count; `st_nlink` is narrower than u64 on some targets.
-#[allow(clippy::unnecessary_cast)]
-fn nlink(st: &Stat) -> u64 {
-    st.st_nlink as u64
 }
 
 #[cfg(test)]

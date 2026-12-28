@@ -247,10 +247,8 @@ fn check_scratch_path(p: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn show(path: &Path) -> std::borrow::Cow<'static, str> {
-    crate::detect::escape_controls(&path.to_string_lossy())
-        .into_owned()
-        .into()
+fn show(path: &Path) -> String {
+    crate::detect::escape_controls(&path.to_string_lossy()).into_owned()
 }
 
 #[cfg(test)]

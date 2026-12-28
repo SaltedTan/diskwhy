@@ -685,18 +685,14 @@ fn bytes(st: &Stat) -> u64 {
 
 /// mtime in seconds; `st_mtime` is narrower than i64 on 32-bit targets.
 #[allow(clippy::unnecessary_cast)]
-fn mtime(st: &Stat) -> i64 {
+pub(crate) fn mtime(st: &Stat) -> i64 {
     st.st_mtime as i64
 }
 
 /// Link count; `st_nlink` is narrower than u64 on some targets.
 #[allow(clippy::unnecessary_cast)]
-fn nlink(st: &Stat) -> u64 {
+pub(crate) fn nlink(st: &Stat) -> u64 {
     st.st_nlink as u64
-}
-
-fn is_dir(st: &Stat) -> bool {
-    FileType::from_raw_mode(st.st_mode) == FileType::Directory
 }
 
 fn lstat(path: &Path) -> io::Result<Stat> {
@@ -752,7 +748,7 @@ pub fn scan(
             source,
         })?;
         shared.note_dev(root, st.st_dev);
-        let id = if is_dir(&st) {
+        let id = if FileType::from_raw_mode(st.st_mode) == FileType::Directory {
             pool.install(|| walk_dir(&shared, root.clone(), &st, 0, NO_PARENT))
         } else {
             let linked = st.st_nlink > 1;
@@ -824,7 +820,7 @@ pub fn scan(
             in_roots.push(root_of(&nodes, l.first_node));
             let mut lca = Some(l.first_node);
             if l.more_head != NO_MORE {
-                fill_path(
+                tree::fill_path(
                     &nodes,
                     &names,
                     l.first_node,
@@ -838,7 +834,7 @@ pub fn scan(
                     seen += 1;
                     in_roots.push(root_of(&nodes, e.node));
                     lca = lca.and_then(|a| common_ancestor(&nodes, a, e.node));
-                    fill_path(
+                    tree::fill_path(
                         &nodes,
                         &names,
                         e.node,
@@ -974,34 +970,6 @@ fn root_of(nodes: &[TreeNode], mut n: NodeId) -> NodeId {
     n
 }
 
-/// Writes the path of entry `file` in directory `node` into `buf` (just the
-/// node's path when `file` is empty), as [`ScanTree::path`] plus a join
-/// would build it. `chain` is scratch space.
-fn fill_path(
-    nodes: &[TreeNode],
-    names: &[u8],
-    mut node: NodeId,
-    file: &[u8],
-    buf: &mut PathBuf,
-    chain: &mut Vec<NodeId>,
-) {
-    buf.as_mut_os_string().clear();
-    chain.clear();
-    loop {
-        chain.push(node);
-        match nodes[node as usize].parent {
-            NO_PARENT => break,
-            p => node = p,
-        }
-    }
-    for &n in chain.iter().rev() {
-        buf.push(tree::name_in(names, &nodes[n as usize]));
-    }
-    if !file.is_empty() {
-        buf.push(OsStr::from_bytes(file));
-    }
-}
-
 /// The lowest node that is `a` or an ancestor of it and `b` or an ancestor of
 /// it; `None` when they lie under different roots.
 fn common_ancestor(nodes: &[TreeNode], mut a: NodeId, mut b: NodeId) -> Option<NodeId> {
@@ -1124,7 +1092,7 @@ fn walk_dir(sh: &Shared<'_>, path: PathBuf, st: &Stat, depth: u32, parent: u32) 
                     if ft != FileType::Directory {
                         newest_mtime = newest_mtime.max(mtime(&cst));
                     }
-                    if is_dir(&cst) {
+                    if ft == FileType::Directory {
                         let child = path.join(OsStr::from_bytes(nb));
                         if let Some(reason) = sh.crosses_boundary(&child, child_dev, dev) {
                             sh.skip(child, dev, reason);
@@ -1514,28 +1482,29 @@ mod tests {
         assert!(!covered("/mnt/e", "/mnt/e/x", 50));
     }
 
+    // Devices of directories between the roots: /mnt/b/snap is a
+    // snapshot (33), /mnt/b/sub a writable subvolume (31) holding a
+    // read-only one at /mnt/b/sub/ro (34), and /mnt/b/snap/sub a
+    // writable subvolume (32) inside the snapshot.
+    fn dev_of(p: &Path) -> Option<u64> {
+        Some(if p.starts_with("/mnt/b/snap/sub") {
+            32
+        } else if p.starts_with("/mnt/b/snap") {
+            33
+        } else if p.starts_with("/mnt/b/sub/ro") {
+            34
+        } else if p.starts_with("/mnt/b/sub") {
+            31
+        } else if p.starts_with("/mnt/b/mounted") {
+            33
+        } else {
+            28
+        })
+    }
+
     #[test]
     fn a_root_inside_a_skipped_subvolume_is_not_reached_from_above() {
         let t = MountTable::parse(TABLE);
-        // Devices of directories between the roots: /mnt/b/snap is a
-        // snapshot (33), /mnt/b/sub a writable subvolume (31) holding a
-        // read-only one at /mnt/b/sub/ro (34), and /mnt/b/snap/sub a
-        // writable subvolume (32) inside the snapshot.
-        let dev_of = |p: &Path| -> Option<u64> {
-            Some(if p.starts_with("/mnt/b/snap/sub") {
-                32
-            } else if p.starts_with("/mnt/b/snap") {
-                33
-            } else if p.starts_with("/mnt/b/sub/ro") {
-                34
-            } else if p.starts_with("/mnt/b/sub") {
-                31
-            } else if p.starts_with("/mnt/b/mounted") {
-                33
-            } else {
-                28
-            })
-        };
         let skipped = |outer: &str, inner: &str| {
             let (outer, inner) = (Path::new(outer), Path::new(inner));
             let devs = (dev_of(outer).unwrap(), dev_of(inner).unwrap());
@@ -1566,16 +1535,6 @@ mod tests {
 
     #[test]
     fn a_root_inside_a_skipped_subvolume_is_kept() {
-        // /mnt/b/snap is a snapshot (33), /mnt/b/sub a writable subvolume (31).
-        let dev_of = |p: &Path| -> Option<u64> {
-            Some(if p.starts_with("/mnt/b/snap") {
-                33
-            } else if p.starts_with("/mnt/b/sub") {
-                31
-            } else {
-                28
-            })
-        };
         let keep = |paths: &[&str], one_filesystem: bool| -> Vec<PathBuf> {
             let roots = paths
                 .iter()
