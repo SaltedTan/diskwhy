@@ -214,20 +214,28 @@ mod tests {
 
     #[test]
     fn finds_our_own_deleted_open_file() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::symlink;
+
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("gone");
         let mut f = fs::File::create(&p).unwrap();
         f.write_all(&vec![7u8; 256 * 1024]).unwrap();
         f.sync_all().unwrap();
-        let dev = f.metadata().unwrap().dev();
         fs::remove_file(&p).unwrap();
-        let found = deleted_open_files();
-        let d = found.for_dev(dev);
-        assert!(
-            d.files >= 1,
-            "expected our deleted file on dev {dev}: {found:?}"
-        );
-        assert!(d.bytes >= 256 * 1024, "{d:?}");
-        drop(f);
+        let md = f.metadata().unwrap();
+
+        // Expose only this unlinked inode, twice, through a synthetic proc
+        // directory. Its descriptor still supplies the real stat results.
+        let fd = dir.path().join("123/fd");
+        fs::create_dir_all(&fd).unwrap();
+        let deleted = dir.path().join("gone (deleted)");
+        symlink(format!("/proc/self/fd/{}", f.as_raw_fd()), &deleted).unwrap();
+        symlink(&deleted, fd.join("5")).unwrap();
+        symlink(&deleted, fd.join("7")).unwrap();
+
+        let d = deleted_open_files_in(dir.path()).for_dev(md.dev());
+        assert_eq!(d.files, 1);
+        assert_eq!(d.bytes, md.blocks() * 512);
     }
 }
