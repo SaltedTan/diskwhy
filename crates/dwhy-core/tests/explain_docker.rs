@@ -44,6 +44,7 @@ fn findings(d: &docker::Snapshot) -> Vec<Finding> {
             path: "/var/run/docker.sock".into(),
             exists: true,
             accessible: true,
+            listening: None,
         },
         docker: Source::fixed(d.clone()),
         cancel: Default::default(),

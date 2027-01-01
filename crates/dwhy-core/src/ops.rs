@@ -601,7 +601,19 @@ pub fn explain(
             {
                 context.push(c);
             }
-            let (path, walked) = match scan::absolute_nofollow(&abs) {
+            let resolved = scan::absolute_nofollow(&abs);
+            // ios-simulator and vm-disk name single files, which they read
+            // in the directory the walk holds.
+            let at = resolved.as_deref().unwrap_or(&abs);
+            if only.iter().any(|n| n == "ios-simulator") {
+                context.extend(detectors::IosSimulator::from_system().context_root(at));
+            }
+            if only.iter().any(|n| n == "vm-disk")
+                && let Some(home) = &ctx.home
+            {
+                context.extend(detectors::VmDisk::context_root(at, home));
+            }
+            let (path, walked) = match resolved {
                 Ok(resolved) => (
                     resolved.to_str().ok_or(EXPLAIN_UTF8_PATH)?.to_owned(),
                     explain_path(&resolved, &context, fe, &mut notes),

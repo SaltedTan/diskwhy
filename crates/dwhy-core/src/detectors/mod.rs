@@ -6,7 +6,9 @@ mod dir;
 mod docker;
 mod docker_logs;
 mod git_worktree;
+mod ios_simulator;
 mod journald;
+mod measured;
 mod node_modules;
 mod old_kernels;
 mod snap_revisions;
@@ -15,6 +17,7 @@ mod tool_versions;
 mod trash;
 mod user_cache;
 mod venv;
+mod vm_disk;
 
 use std::io::Read;
 use std::path::Path;
@@ -37,6 +40,7 @@ pub use docker_logs::{DockerLogs, MIN_LOG_BYTES};
 pub use git_worktree::{
     GitWorktree, STALE_DAYS, WorktreeEntry, parse_porcelain, parse_porcelain_z,
 };
+pub use ios_simulator::{IosSimulator, SimulatorMinimums};
 pub use journald::Journald;
 pub use node_modules::NodeModules;
 pub use old_kernels::{APT_REMOVAL_SET, OldKernels, removal_set_guard, running_release};
@@ -47,6 +51,7 @@ pub use tool_versions::ToolVersions;
 pub use trash::{TRASH_RECENT_DAYS, Trash};
 pub use user_cache::{RECENT_HOURS, UserCache};
 pub use venv::Venv;
+pub use vm_disk::{MIN_VM_DISK_BYTES, VmDisk};
 
 fn command_action(argv: Vec<String>) -> Action {
     Action {
@@ -89,6 +94,8 @@ pub fn registry() -> Vec<Box<dyn Detector>> {
         Box::new(SnapRevisions::from_system()),
         Box::new(OldKernels::from_system()),
         Box::new(DockerLogs::from_system()),
+        Box::new(IosSimulator::from_system()),
+        Box::new(VmDisk::from_system()),
     ]
 }
 

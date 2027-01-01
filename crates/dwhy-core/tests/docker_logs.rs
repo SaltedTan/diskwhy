@@ -41,6 +41,7 @@ fn socket(exists: bool, accessible: bool) -> DockerSocket {
         path: "/run/docker.sock".into(),
         exists,
         accessible,
+        listening: None,
     }
 }
 

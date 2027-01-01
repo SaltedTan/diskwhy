@@ -28,6 +28,7 @@ pub fn ctx() -> DetectContext {
             path: "/nonexistent".into(),
             exists: false,
             accessible: false,
+            listening: None,
         },
         docker: dwhy_core::docker::Source::none(),
         cancel: Default::default(),

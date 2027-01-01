@@ -34,6 +34,7 @@ fn ctx(home: &Path, tools: &[&str]) -> DetectContext {
             path: "/nonexistent".into(),
             exists: false,
             accessible: false,
+            listening: None,
         },
         docker: dwhy_core::docker::Source::none(),
         cancel: Default::default(),
@@ -373,6 +374,203 @@ fn hugging_face_overrides_never_cover_the_token() {
     let found = detect(h, &env, &[]);
     let paths: Vec<&PathBuf> = found.keys().collect();
     assert_eq!(paths, [&hf_home.join("hub")]);
+}
+
+#[test]
+fn finds_bun_and_gradle_caches_without_touching_gradle_config() {
+    let d = tempfile::tempdir().unwrap();
+    let h = fs::canonicalize(d.path()).unwrap();
+    let h = h.as_path();
+    write(&h.join(".bun/install/cache/pkg/blob"), 2 * MB);
+    write(&h.join(".gradle/caches/modules-2/files-2.1/a"), 2 * MB);
+    write(&h.join(".gradle/gradle.properties"), 2 * MB);
+    write(&h.join(".gradle/init.d/setup.gradle"), 2 * MB);
+    age_tree(h, 3);
+    let found = detect(h, &[], &[]);
+    let mut paths: Vec<String> = found
+        .keys()
+        .map(|p| p.strip_prefix(h).unwrap().display().to_string())
+        .collect();
+    paths.sort();
+    assert_eq!(paths, [".bun/install/cache", ".gradle/caches"]);
+
+    let bun = &found[&h.join(".bun/install/cache")];
+    assert_eq!(bun.tier, Tier::Regenerable);
+    assert_eq!(bun.action.kind, ActionKind::RemovePath);
+    assert_eq!(
+        bun.recovery.cost,
+        "Bun downloads packages again on the next install"
+    );
+    assert!(
+        bun.reason.starts_with("Bun package cache ("),
+        "{}",
+        bun.reason
+    );
+
+    let gradle = &found[&h.join(".gradle/caches")];
+    assert_eq!(gradle.tier, Tier::Regenerable);
+    assert_eq!(gradle.action.kind, ActionKind::RemovePath);
+    assert_eq!(
+        gradle.recovery.cost,
+        "Gradle downloads dependencies and rebuilds caches on the next build"
+    );
+    assert!(
+        gradle.bytes < 3 * MB as u64,
+        "gradle.properties and init.d are outside the finding: {}",
+        gradle.bytes
+    );
+    assert!(!found.contains_key(&h.join(".gradle")));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_detects_cocoapods_and_swiftpm_caches() {
+    let d = tempfile::tempdir().unwrap();
+    let h = fs::canonicalize(d.path()).unwrap();
+    let h = h.as_path();
+    write(&h.join("Library/Caches/CocoaPods/Pods/x"), 2 * MB);
+    write(
+        &h.join("Library/Caches/org.swift.swiftpm/repositories/x"),
+        2 * MB,
+    );
+    age_tree(h, 3);
+    let found = detect(h, &[], &[]);
+    let mut paths: Vec<String> = found
+        .keys()
+        .map(|p| p.strip_prefix(h).unwrap().display().to_string())
+        .collect();
+    paths.sort();
+    assert_eq!(
+        paths,
+        [
+            "Library/Caches/CocoaPods",
+            "Library/Caches/org.swift.swiftpm"
+        ]
+    );
+    for rel in [
+        "Library/Caches/CocoaPods",
+        "Library/Caches/org.swift.swiftpm",
+    ] {
+        let f = &found[&h.join(rel)];
+        assert_eq!(f.tier, Tier::Regenerable, "{rel}");
+        assert_eq!(f.action.kind, ActionKind::RemovePath, "{rel}");
+        assert!(f.guards.is_empty(), "{rel}");
+    }
+    assert_eq!(
+        found[&h.join("Library/Caches/CocoaPods")].recovery.cost,
+        "CocoaPods downloads missing pods the next time you run `pod install`"
+    );
+    assert_eq!(
+        found[&h.join("Library/Caches/org.swift.swiftpm")]
+            .recovery
+            .cost,
+        "Swift Package Manager fetches missing packages on the next build"
+    );
+}
+
+#[test]
+fn overlapping_cache_locations_cannot_bypass_advice_or_remove_gradle_config() {
+    let (_t, h) = common::base();
+    let bun = h.join(".bun/install/cache");
+    let gradle = h.join(".gradle");
+    write(&bun.join("caches/packages"), 2 * MB);
+    write(&bun.join("gradle.properties"), 1024);
+    write(&gradle.join("caches/files"), 2 * MB);
+    write(&gradle.join("init.d/setup.gradle"), 2 * MB);
+    age_tree(&h, 3);
+    let env = [
+        ("GRADLE_USER_HOME", bun.display().to_string()),
+        ("PIP_CACHE_DIR", gradle.display().to_string()),
+        ("UV_CACHE_DIR", gradle.join("init.d").display().to_string()),
+    ];
+    let found = detect(&h, &env, &[]);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[&bun.join("caches")].action.kind, ActionKind::Advice);
+
+    let env = [
+        (
+            "BUN_INSTALL_CACHE_DIR",
+            gradle.join("caches").display().to_string(),
+        ),
+        (
+            "PIP_CACHE_DIR",
+            gradle.join("caches/nested").display().to_string(),
+        ),
+    ];
+    write(&gradle.join("caches/nested/files"), 2 * MB);
+    age_tree(&h, 3);
+    let found = detect(&h, &env, &["pip"]);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(
+        found[&gradle.join("caches")].action.kind,
+        ActionKind::Advice
+    );
+}
+
+#[test]
+fn bun_and_gradle_overrides_are_advice_only() {
+    let d = tempfile::tempdir().unwrap();
+    let h = fs::canonicalize(d.path()).unwrap();
+    let h = h.as_path();
+    let documents = h.join("Documents");
+    write(&documents.join("thesis.pages"), 2 * MB);
+    let custom = h.join("custom-gradle");
+    write(&custom.join("caches/modules-2/a"), 2 * MB);
+    age_tree(h, 300);
+    let env = [
+        ("BUN_INSTALL_CACHE_DIR", documents.display().to_string()),
+        ("GRADLE_USER_HOME", custom.display().to_string()),
+    ];
+    let found = detect(h, &env, &["brew", "pip"]);
+    assert_eq!(found.len(), 2, "{:?}", found.keys().collect::<Vec<_>>());
+    for path in [&documents, &custom.join("caches")] {
+        let f = &found[path];
+        assert_eq!(f.tier, Tier::Review, "{path:?}");
+        assert_eq!(f.action.kind, ActionKind::Advice, "{path:?}");
+        assert_eq!(f.action.argv, None);
+        assert!(f.reason.contains("may hold more"), "{}", f.reason);
+    }
+
+    // Another cache variable must not turn the same advice into removal.
+    let env = [
+        env[0].clone(),
+        env[1].clone(),
+        ("PIP_CACHE_DIR", documents.display().to_string()),
+    ];
+    let found = detect(h, &env, &["pip"]);
+    assert_eq!(found[&documents].action.kind, ActionKind::Advice);
+    let env = [
+        env[0].clone(),
+        env[1].clone(),
+        ("PIP_CACHE_DIR", custom.join("caches").display().to_string()),
+    ];
+    let found = detect(h, &env, &["pip"]);
+    assert_eq!(
+        found[&custom.join("caches")].action.kind,
+        ActionKind::Advice
+    );
+
+    // Pointing the variables at their defaults still yields path removal.
+    let d2 = tempfile::tempdir().unwrap();
+    let h2 = fs::canonicalize(d2.path()).unwrap();
+    let h2 = h2.as_path();
+    write(&h2.join(".bun/install/cache/pkg/blob"), 2 * MB);
+    write(&h2.join(".gradle/caches/modules-2/a"), 2 * MB);
+    age_tree(h2, 3);
+    let env = [
+        (
+            "BUN_INSTALL_CACHE_DIR",
+            h2.join(".bun/install/cache").display().to_string(),
+        ),
+        ("GRADLE_USER_HOME", h2.join(".gradle").display().to_string()),
+    ];
+    let found = detect(h2, &env, &[]);
+    assert_eq!(found.len(), 2, "{:?}", found.keys().collect::<Vec<_>>());
+    for rel in [".bun/install/cache", ".gradle/caches"] {
+        let f = &found[&h2.join(rel)];
+        assert_eq!(f.tier, Tier::Regenerable, "{rel}");
+        assert_eq!(f.action.kind, ActionKind::RemovePath, "{rel}");
+    }
 }
 
 #[cfg(target_os = "macos")]

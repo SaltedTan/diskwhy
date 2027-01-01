@@ -1187,6 +1187,7 @@ fn doctor_sample() -> DoctorReport {
             path: "/var/run/docker.sock".into(),
             exists: true,
             accessible: true,
+            listening: None,
         },
         tools: vec![
             ToolStatus {
@@ -1226,7 +1227,17 @@ fn doctor_report_shape() {
 
 #[test]
 fn doctor_report_round_trips() {
-    assert_round_trip(&doctor_sample());
+    let mut report = doctor_sample();
+    assert_round_trip(&report);
+    let old = serde_json::to_value(&report).unwrap();
+    assert!(old["docker_socket"].get("listening").is_none());
+    for listening in [true, false] {
+        report.docker_socket.listening = Some(listening);
+        report.docker_socket.accessible = listening;
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["docker_socket"]["listening"], listening);
+        assert_round_trip(&report);
+    }
 }
 
 #[test]

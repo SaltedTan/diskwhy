@@ -156,6 +156,24 @@ expression: v
       "name": "docker-logs",
       "ran": false,
       "status": "[status]"
+    },
+    {
+      "detail": "[detail]",
+      "elapsed_ms": "[elapsed_ms]",
+      "error": null,
+      "findings": 0,
+      "name": "ios-simulator",
+      "ran": false,
+      "status": "[status]"
+    },
+    {
+      "detail": "[detail]",
+      "elapsed_ms": "[elapsed_ms]",
+      "error": null,
+      "findings": 0,
+      "name": "vm-disk",
+      "ran": false,
+      "status": "[status]"
     }
   ],
   "docker": null,

@@ -38,6 +38,7 @@ fn ctx(cargo: Option<&str>) -> DetectContext {
             path: "/nonexistent".into(),
             exists: false,
             accessible: false,
+            listening: None,
         },
         docker: dwhy_core::docker::Source::none(),
         cancel: Default::default(),
@@ -141,7 +142,14 @@ fn action_text_is_shell_quoted_but_argv_is_raw() {
 #[test]
 fn system_detectors_are_registered() {
     let detectors = dwhy_core::detectors::registry();
-    for name in ["apt-cache", "journald", "old-kernels", "snap-revisions"] {
+    for name in [
+        "apt-cache",
+        "journald",
+        "old-kernels",
+        "snap-revisions",
+        "ios-simulator",
+        "vm-disk",
+    ] {
         assert!(
             detectors.iter().any(|d| d.name() == name),
             "missing detector {name}"

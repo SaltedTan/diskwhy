@@ -542,6 +542,9 @@ pub(crate) fn ownership_block<'a>(
 /// Nor to `journald`, `apt-cache` and `old-kernels`, whose cleanup commands
 /// operate on files managed by their respective tools. `snap-revisions`
 /// has only diagnostic checks.
+///
+/// Nor to `ios-simulator`, whose devices `simctl` manages, and `vm-disk`,
+/// which is advice only.
 pub(crate) fn git_guarded(f: &Finding) -> bool {
     !matches!(
         f.detector.as_str(),
@@ -551,6 +554,8 @@ pub(crate) fn git_guarded(f: &Finding) -> bool {
             | "apt-cache"
             | "snap-revisions"
             | "old-kernels"
+            | "ios-simulator"
+            | "vm-disk"
     )
 }
 

@@ -18,7 +18,6 @@ use std::process::{Command, Stdio};
 use crate::detect::{
     DetectContext, PATH_NOT_UTF8, add_lossy_guard, escape_controls, lossy_argv, lossy_detail,
 };
-use crate::detectors::APT_REMOVAL_SET;
 use crate::guard::{self, Processes};
 use crate::mounts::MountTable;
 use crate::plan::{
@@ -210,9 +209,8 @@ pub struct Check {
     /// below another root on its own.
     pub tree_root: Option<PathBuf>,
     nested: Vec<MeasuredRoot>,
-    /// For a ready `old-kernels` item: the context to run `apt-removal-set`
-    /// with again right before its command runs, since an earlier purge in
-    /// the same apply can change what this one removes.
+    /// Context for commands whose external state must be checked again
+    /// just before dispatch.
     recheck: Option<Box<DetectContext>>,
 }
 
@@ -299,7 +297,7 @@ pub fn evaluate(
             c.item.detail = format!("blocked by {}", blocks(&f));
         } else {
             c.nested = nested.to_vec();
-            if f.detector == "old-kernels" {
+            if matches!(f.detector.as_str(), "old-kernels" | "ios-simulator") {
                 c.recheck = Some(Box::new(ctx.clone()));
             }
         }
@@ -784,27 +782,34 @@ fn run(
     if (options.stop)() {
         return (ApplyOutcome::Skipped, NOT_RUN_STOPPED.into());
     }
-    // `apt-removal-set` again, just before the purge: an earlier purge in
-    // this apply may have changed what this one removes.
+    // A simulator could have booted or an earlier purge could have
+    // changed the packages apt would remove since the apply scan.
     if item.action.kind == ActionKind::Command
         && let Some(ctx) = c.recheck.as_deref()
     {
         let Some(fresh) = c.fresh.as_ref() else {
-            return (
-                ApplyOutcome::Skipped,
-                format!("blocked by {APT_REMOVAL_SET}: no fresh finding to check; not run"),
-            );
+            return (ApplyOutcome::Skipped, "no fresh finding to check".into());
         };
-        let g =
-            crate::detectors::removal_set_guard(fresh, ctx, crate::detectors::running_release());
+        let g = if fresh.detector == "ios-simulator" {
+            crate::detectors::IosSimulator::deletion_guard(ctx, fresh)
+        } else {
+            crate::detectors::removal_set_guard(fresh, ctx, crate::detectors::running_release())
+        };
         item.guards.retain(|old| old.name != g.name);
         item.guards.push(g.clone());
         if g.status == GuardStatus::Block {
             return (
                 ApplyOutcome::Skipped,
-                format!("blocked by {APT_REMOVAL_SET}: {}; not run", g.detail),
+                format!("blocked by {}: {}; not run", g.name, g.detail),
             );
         }
+    }
+    if c.recheck.is_some()
+        && let Some(detail) = changed_removal_root(&item.path, c.inode.into(), &c.nested, |path| {
+            removed_paths.contains(path)
+        })
+    {
+        return c.skip_changed(detail);
     }
     match item.action.kind {
         ActionKind::RemovePath => {
@@ -840,7 +845,7 @@ fn run(
             if options.isolate_commands {
                 command.process_group(0);
             }
-            // The last apt simulation can take seconds. A stop during
+            // The last check can take seconds. A stop during
             // that check must still prevent dispatch.
             if (options.stop)() {
                 return (ApplyOutcome::Skipped, NOT_RUN_STOPPED.into());
