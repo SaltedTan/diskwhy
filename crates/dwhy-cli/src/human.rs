@@ -1122,10 +1122,12 @@ pub fn render_doctor(w: &mut impl Write, d: &DoctorReport) -> io::Result<()> {
     if !socket.exists && !Path::new(&socket.path).is_absolute() {
         writeln!(w, "{}", escape_controls(&socket.missing_reason()))?;
     } else {
-        let status = match (socket.exists, socket.accessible) {
-            (false, _) => "absent",
-            (true, false) => "not accessible",
-            (true, true) => "accessible",
+        let status = match (socket.exists, socket.accessible, socket.listening) {
+            (false, _, _) => "absent",
+            (true, _, Some(false)) => "no daemon listening",
+            (true, false, _) => "not accessible",
+            (true, true, Some(true)) => "listening",
+            (true, true, None) => "accessible",
         };
         writeln!(w, "socket {}: {status}", escape_controls(&socket.path))?;
     }
@@ -2145,7 +2147,7 @@ mod tests {
             status: DetectorAvailability::Available,
             detail: format!("detail {EVIL}"),
         };
-        let d = DoctorReport {
+        let mut d = DoctorReport {
             schema: SCHEMA.into(),
             tool: Tool::current(),
             host: format!("host-{EVIL}"),
@@ -2157,6 +2159,7 @@ mod tests {
                 path: format!("/run/{EVIL}.sock"),
                 exists: false,
                 accessible: false,
+                listening: None,
             },
             tools: vec![
                 ToolStatus {
@@ -2192,6 +2195,20 @@ mod tests {
             format!("note: note about {EVIL_SHOWN}"),
         ] {
             assert!(text.contains(&shown), "{shown:?} not in\n{text}");
+        }
+        d.docker_socket.exists = true;
+        for (accessible, listening, status) in [
+            (false, None, "not accessible"),
+            (false, Some(false), "no daemon listening"),
+            (true, None, "accessible"),
+            (true, Some(true), "listening"),
+        ] {
+            d.docker_socket.accessible = accessible;
+            d.docker_socket.listening = listening;
+            let mut out = Vec::new();
+            render_doctor(&mut out, &d).unwrap();
+            let text = String::from_utf8(out).unwrap();
+            assert!(text.contains(&format!("socket /run/{EVIL_SHOWN}.sock: {status}")));
         }
     }
 }

@@ -598,7 +598,8 @@ fn doctor_json() {
             "journalctl",
             "apt-get",
             "snap",
-            "dpkg-query"
+            "dpkg-query",
+            "xcrun"
         ]
     );
     assert!(v["detectors"].as_array().unwrap().len() >= 12);
@@ -2580,6 +2581,107 @@ fn explain_tool_versions_through_their_context_root() {
 }
 
 #[test]
+fn explain_a_simulator_device_through_its_parent() {
+    const UDID: &str = "999AAF3C-0298-4228-9344-4C8017CFAC7A";
+    let t = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(t.path()).unwrap();
+    let (home, state) = (base.join("home"), base.join("state"));
+    let device = home
+        .join("Library/Developer/CoreSimulator/Devices")
+        .join(UDID);
+    fs::create_dir_all(device.join("data")).unwrap();
+    fs::write(device.join("data/blob"), vec![7u8; 2 << 20]).unwrap();
+    // `dwhy_home` has only this directory on PATH. Written by a child, so
+    // that no other test's fork holds it open for writing.
+    let bin = state.join("no-bin");
+    fs::create_dir_all(&bin).unwrap();
+    let list = serde_json::json!({"devices": {"com.apple.CoreSimulator.SimRuntime.iOS-17-5": [{
+        "udid": UDID,
+        "name": "iPhone 15",
+        "state": "Shutdown",
+        "isAvailable": false,
+        "dataPath": device.join("data"),
+    }]}});
+    fs::write(bin.join("devices.json"), list.to_string()).unwrap();
+    let script = r#"#!/bin/sh
+[ "$*" = 'simctl list devices -j' ] || exit 9
+exec /bin/cat "${0%/*}/devices.json"
+"#;
+    let st = Command::new("sh")
+        .args([
+            "-c",
+            "printf '%s' \"$2\" > \"$1\" && chmod 700 \"$1\"",
+            "sh",
+        ])
+        .arg(bin.join("xcrun"))
+        .arg(script)
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    let path = device.to_str().unwrap();
+    let out = dwhy_home(
+        &home,
+        &state,
+        &[
+            "explain",
+            path,
+            "--json",
+            "-q",
+            "--detectors",
+            "ios-simulator",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let v = json_of(&out);
+    assert_eq!(v["notes"], serde_json::json!([]), "{v}");
+    assert_eq!(v["finding"]["path"], path, "{v}");
+    assert_eq!(
+        v["finding"]["action"]["argv"],
+        serde_json::json!(["xcrun", "simctl", "delete", UDID])
+    );
+}
+
+#[test]
+fn explain_vm_disks_through_their_directory() {
+    let t = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(t.path()).unwrap();
+    let (home, state) = (base.join("home"), base.join("state"));
+    fs::create_dir_all(&state).unwrap();
+    let avd = home.join(".android/avd/Pixel.avd");
+    let mut disks = vec![(avd.clone(), avd.join("userdata.img"))];
+    if cfg!(target_os = "macos") {
+        // Single files: explain walks the directory they are in.
+        for rel in [
+            "Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw",
+            ".orbstack/data/data.img",
+        ] {
+            disks.push((home.join(rel), home.join(rel)));
+        }
+    }
+    for (path, file) in disks {
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, vec![7u8; 100 << 20]).unwrap();
+        let path = path.to_str().unwrap();
+        let out = dwhy_home(
+            &home,
+            &state,
+            &["explain", path, "--json", "-q", "--detectors", "vm-disk"],
+        );
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let v = json_of(&out);
+        assert_eq!(v["notes"], serde_json::json!([]), "{v}");
+        assert_eq!(
+            v["finding"]["id"],
+            dwhy_core::detect::finding_id("vm-disk", path).as_str(),
+            "{v}"
+        );
+        assert_eq!(v["finding"]["action"]["kind"], "advice");
+        fs::remove_file(&file).unwrap();
+    }
+}
+
+#[test]
 fn explain_size_counts_files_hardlinked_from_outside_the_path() {
     let t = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(t.path()).unwrap();
@@ -3143,6 +3245,7 @@ impl Twin {
                 path: "/nonexistent".into(),
                 exists: false,
                 accessible: false,
+                listening: None,
             },
             docker: dwhy_core::docker::Source::none(),
             cancel: Default::default(),

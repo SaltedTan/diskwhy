@@ -1110,6 +1110,7 @@ fn doctor_requires_the_volume_detectors_docker_cli() {
             path: "/fixture/docker.sock".into(),
             exists: true,
             accessible: true,
+            listening: None,
         },
         docker: dwhy_core::docker::Source::none(),
         cancel: Default::default(),

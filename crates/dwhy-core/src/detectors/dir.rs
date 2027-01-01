@@ -1,4 +1,4 @@
-//! Directory reads shared by the apt and snap detectors.
+//! Directory reads shared by detectors that look at files.
 
 use std::ffi::OsStr;
 use std::mem::MaybeUninit;

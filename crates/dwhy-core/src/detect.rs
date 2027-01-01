@@ -4,8 +4,9 @@
 //!
 //! Detectors only read: they look at the [`ScanTree`] and may read small
 //! files, run read-only tool commands (`old-kernels` runs apt's
-//! simulations), or make read-only Docker or snapd API GETs (see
-//! [`crate::docker`]). They never remove anything.
+//! simulations and `ios-simulator` lists devices and runtimes), or make
+//! read-only Docker or snapd API GETs (see [`crate::docker`]). They never
+//! remove anything.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -65,6 +66,8 @@ pub const CATALOG: &[DetectorInfo] = &[
         Needs::RootAndAll(&["apt-get", "dpkg-query"]),
     ),
     info("docker-logs", "post-MVP", Needs::DockerSocket),
+    info("ios-simulator", "post-MVP", Needs::Requires("xcrun")),
+    info("vm-disk", "post-MVP", Needs::Nothing),
 ];
 
 const fn info(name: &'static str, milestone: &'static str, needs: Needs) -> DetectorInfo {
@@ -194,6 +197,10 @@ pub fn availability(info: &DetectorInfo, ctx: &DetectContext) -> (DetectorAvaila
         Needs::Requires(t) => (Unavailable, ctx.missing(t)),
         Needs::Docker if !ctx.on_path("docker") => (Unavailable, ctx.missing("docker")),
         Needs::Docker | Needs::DockerSocket if !sock.exists => (Unavailable, sock.missing_reason()),
+        Needs::Docker | Needs::DockerSocket if sock.listening == Some(false) => (
+            Unavailable,
+            format!("no Docker daemon is listening on {}", sock.path),
+        ),
         Needs::Docker | Needs::DockerSocket if !sock.accessible => (
             Unavailable,
             format!("cannot access Docker socket {}", sock.path),
@@ -639,6 +646,7 @@ pub(crate) mod tests {
                 path: "/var/run/docker.sock".into(),
                 exists: false,
                 accessible: false,
+                listening: None,
             },
             docker: crate::docker::Source::none(),
             cancel: Default::default(),

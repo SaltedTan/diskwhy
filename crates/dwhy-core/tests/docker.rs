@@ -44,6 +44,7 @@ fn ctx_with(source: Arc<Source>) -> DetectContext {
             path: "/var/run/docker.sock".into(),
             exists: true,
             accessible: true,
+            listening: None,
         },
         docker: source,
         cancel: Default::default(),

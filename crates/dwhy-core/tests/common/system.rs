@@ -7,8 +7,12 @@ use std::time::{Duration, SystemTime};
 
 use dwhy_core::apply::{self, Audit, Env};
 use dwhy_core::detect::{self, DetectContext, Detector};
+use dwhy_core::guard::Processes;
 use dwhy_core::mounts::MountTable;
-use dwhy_core::report::{DetectorAvailability, Plan, ToolStatus};
+use dwhy_core::plan::{self, Selection};
+use dwhy_core::report::{
+    ActionKind, DetectorAvailability, Finding, FindingsSummary, Plan, PlanScan, Tier, ToolStatus,
+};
 use dwhy_core::tree::ScanTree;
 
 use super::{base, file};
@@ -67,6 +71,49 @@ pub fn assert_requires_root_and_tool(
         (count, true, DetectorAvailability::Available)
     );
     assert_eq!(r.findings, count as u64);
+}
+
+/// A plan of `found` up to the `review` tier.
+pub fn review_plan(found: Vec<Finding>, tree: &ScanTree, cx: &DetectContext) -> Plan {
+    plan::build(
+        found,
+        &Selection {
+            tier: Some(Tier::Review),
+            ..Default::default()
+        },
+        tree,
+        cx,
+        &Processes::default(),
+        "host".into(),
+        PlanScan {
+            roots: vec![],
+            one_filesystem: true,
+            detectors: None,
+        },
+    )
+    .unwrap()
+}
+
+/// `found` is advice with nothing to run, which plans leave out, `--select`
+/// refuses and reclaimable totals do not count.
+#[track_caller]
+pub fn assert_advice_only(found: &[Finding], tree: &ScanTree, cx: &DetectContext) {
+    assert!(!found.is_empty());
+    for f in found {
+        assert_eq!(f.tier, Tier::Review, "{f:?}");
+        assert_eq!(f.action.kind, ActionKind::Advice, "{f:?}");
+        assert_eq!(f.action.argv, None, "{f:?}");
+        let by_id = Selection {
+            select: vec![f.id.clone()],
+            ..Default::default()
+        };
+        let err = plan::select(found.to_vec(), &by_id).unwrap_err();
+        assert!(err.contains("only advice"), "{err}");
+    }
+    let summary = FindingsSummary::from_findings(found);
+    assert_eq!(summary.reclaimable_bytes, 0);
+    assert_eq!(summary.by_tier.review.advice_count as usize, found.len());
+    assert!(review_plan(found.to_vec(), tree, cx).items.is_empty());
 }
 
 /// Writes `bytes` of data to `p`, last modified `days_ago` days ago.

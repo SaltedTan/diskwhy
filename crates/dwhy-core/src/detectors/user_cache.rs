@@ -38,11 +38,14 @@ enum Locate {
     /// `~/<rel>`.
     Home(&'static str),
     /// `~/<rel>`, unless `$VAR` names another directory.
-    #[cfg(target_os = "macos")]
     HomeUnless(&'static str, &'static str),
     /// `$VAR`, when it names another directory than `~/<rel>`.
-    #[cfg(target_os = "macos")]
     EnvUnlessHome(&'static str, &'static str),
+    /// `~/<rel>`, unless `$VAR` names another directory; the cache is then
+    /// `<value>/<suffix>`.
+    HomeUnlessJoin(&'static str, &'static str, &'static str),
+    /// `$VAR/<suffix>`, when it differs from `~/<rel>`.
+    EnvJoinUnlessHome(&'static str, &'static str, &'static str),
     /// npm's cache (`$npm_config_cache`, else `~/.npm`) joined with `<rel>`.
     Npm(&'static str),
     /// `$GOMODCACHE`, else the first `$GOPATH` entry (default `~/go`) + `pkg/mod`.
@@ -67,7 +70,6 @@ enum Clean {
     /// npm takes the cache root, the parent of the reported `_cacache`.
     NpmParent,
     /// Nothing diskwhy should remove by itself: what to do instead.
-    #[cfg(target_os = "macos")]
     Advice(&'static str),
 }
 
@@ -81,6 +83,46 @@ struct Cache {
 }
 
 const CACHES: &[Cache] = &[
+    Cache {
+        what: "Bun package cache",
+        tier: Tier::Regenerable,
+        locate: Locate::HomeUnless("BUN_INSTALL_CACHE_DIR", ".bun/install/cache"),
+        clean: Clean::None,
+        cost: "Bun downloads packages again on the next install",
+        how: None,
+    },
+    // The variable can name any directory, and nothing in one tells a Bun
+    // cache from someone's files.
+    Cache {
+        what: "custom Bun cache (BUN_INSTALL_CACHE_DIR) that may hold more than downloaded packages",
+        tier: Tier::Review,
+        locate: Locate::EnvUnlessHome("BUN_INSTALL_CACHE_DIR", ".bun/install/cache"),
+        clean: Clean::Advice(
+            "check BUN_INSTALL_CACHE_DIR for unrelated files before clearing the cache",
+        ),
+        cost: "Bun downloads packages again. It cannot restore unrelated files",
+        how: None,
+    },
+    Cache {
+        what: "Gradle dependency caches",
+        tier: Tier::Regenerable,
+        locate: Locate::HomeUnlessJoin("GRADLE_USER_HOME", "caches", ".gradle/caches"),
+        clean: Clean::None,
+        cost: "Gradle downloads dependencies and rebuilds caches on the next build",
+        how: None,
+    },
+    // The variable can name any directory, and nothing in one tells a Gradle
+    // cache from someone's files.
+    Cache {
+        what: "custom Gradle cache (GRADLE_USER_HOME/caches) that may hold more than downloaded dependencies",
+        tier: Tier::Review,
+        locate: Locate::EnvJoinUnlessHome("GRADLE_USER_HOME", "caches", ".gradle/caches"),
+        clean: Clean::Advice(
+            "inspect the caches directory first. Keep gradle.properties and init.d in GRADLE_USER_HOME",
+        ),
+        cost: "Gradle downloads dependencies and rebuilds caches on the next build. It cannot restore unrelated files",
+        how: None,
+    },
     Cache {
         what: "pip download and wheel cache",
         tier: Tier::Regenerable,
@@ -240,6 +282,22 @@ const MACOS_CACHES: &[Cache] = &[
         cost: "Xcode recreates simulator caches as needed",
         how: None,
     },
+    Cache {
+        what: "CocoaPods cache",
+        tier: Tier::Regenerable,
+        locate: Locate::Home("Library/Caches/CocoaPods"),
+        clean: Clean::None,
+        cost: "CocoaPods downloads missing pods the next time you run `pod install`",
+        how: None,
+    },
+    Cache {
+        what: "Swift Package Manager cache",
+        tier: Tier::Regenerable,
+        locate: Locate::Home("Library/Caches/org.swift.swiftpm"),
+        clean: Clean::None,
+        cost: "Swift Package Manager fetches missing packages on the next build",
+        how: None,
+    },
 ];
 
 #[cfg(not(target_os = "macos"))]
@@ -324,14 +382,25 @@ impl UserCache {
                 .unwrap_or_else(|| home.join(".local/share"))
                 .join(rel),
             Locate::Home(rel) => home.join(rel),
-            #[cfg(target_os = "macos")]
             Locate::HomeUnless(var, rel) => {
                 let dir = home.join(rel);
                 return self.var(var).is_none_or(|p| p == dir).then_some(dir);
             }
-            #[cfg(target_os = "macos")]
             Locate::EnvUnlessHome(var, rel) => {
                 return self.var(var).filter(|p| *p != home.join(rel));
+            }
+            Locate::HomeUnlessJoin(var, suffix, rel) => {
+                let dir = home.join(rel);
+                return self
+                    .var(var)
+                    .is_none_or(|p| p.join(suffix) == dir)
+                    .then_some(dir);
+            }
+            Locate::EnvJoinUnlessHome(var, suffix, rel) => {
+                return self
+                    .var(var)
+                    .map(|p| p.join(suffix))
+                    .filter(|p| *p != home.join(rel));
             }
             Locate::Npm(rel) => self
                 .first_var(&["npm_config_cache", "NPM_CONFIG_CACHE"])
@@ -367,7 +436,7 @@ impl UserCache {
 
 /// A cache directory must be a real subdirectory: never `/`, never `$HOME`
 /// or one of its ancestors, whatever an environment variable says.
-fn plausible(dir: &Path, home: &Path) -> bool {
+pub(super) fn plausible(dir: &Path, home: &Path) -> bool {
     dir.components().count() >= 3 && !home.starts_with(dir)
 }
 
@@ -375,7 +444,6 @@ fn action(cache: &Cache, dir: &Path, ctx: &DetectContext) -> Action {
     let dir_s = dir.to_string_lossy().into_owned();
     let argv: Option<Vec<String>> = match &cache.clean {
         Clean::None => None,
-        #[cfg(target_os = "macos")]
         Clean::Advice(text) => {
             return Action {
                 kind: ActionKind::Advice,
@@ -416,9 +484,7 @@ fn action(cache: &Cache, dir: &Path, ctx: &DetectContext) -> Action {
         Some(argv) => super::command_action(argv),
         None => {
             let why = match &cache.clean {
-                Clean::None => String::new(),
-                #[cfg(target_os = "macos")]
-                Clean::Advice(_) => String::new(),
+                Clean::None | Clean::Advice(_) => String::new(),
                 Clean::Args(t, _) | Clean::Env(_, t, _) => format!(" ({t} not found)"),
                 Clean::NpmParent => " (npm not found)".into(),
             };
@@ -446,16 +512,36 @@ impl Detector for UserCache {
         };
         let mut out = Vec::new();
         let mut seen: Vec<PathBuf> = Vec::new();
-        // Keep advice-only locations protected even if another tool points
-        // its cache at the same directory.
-        for cache in MACOS_CACHES.iter().chain(CACHES) {
+        // An override can overlap a default or another override in either
+        // direction. Protect advice-only paths before applying size limits
+        // or deduplicating, regardless of the order of the cache table.
+        let caches = MACOS_CACHES.iter().chain(CACHES);
+        let mut protected: Vec<_> = caches
+            .clone()
+            .filter(|c| matches!(c.clean, Clean::Advice(_)))
+            .filter_map(|c| self.locate(&c.locate, home))
+            .filter(|dir| plausible(dir, home))
+            .collect();
+        for gradle in [Some(home.join(".gradle")), self.var("GRADLE_USER_HOME")]
+            .into_iter()
+            .flatten()
+        {
+            protected.extend([gradle.join("gradle.properties"), gradle.join("init.d")]);
+        }
+        for cache in caches {
             let primary = self.locate(&cache.locate, home);
             #[cfg(target_os = "macos")]
             let alt = self.mac_alt(&cache.locate, home);
             #[cfg(not(target_os = "macos"))]
             let alt: Option<PathBuf> = None;
             for dir in primary.into_iter().chain(alt) {
-                if !plausible(&dir, home) || seen.contains(&dir) {
+                if !plausible(&dir, home)
+                    || seen.contains(&dir)
+                    || (!matches!(cache.clean, Clean::Advice(_))
+                        && protected
+                            .iter()
+                            .any(|p| dir.starts_with(p) || p.starts_with(&dir)))
+                {
                     continue;
                 }
                 let Some(id) = tree.find(&dir) else {

@@ -71,6 +71,7 @@ pub const TOOLS: &[(&str, &[&str])] = &[
     ),
     ("snap", &["snap-revisions (root only)"]),
     ("dpkg-query", &["old-kernels (root only)"]),
+    ("xcrun", &["ios-simulator (macOS)"]),
 ];
 
 /// Resolves `name` on `path_var` the way a shell would (first executable hit).
@@ -134,6 +135,7 @@ fn off_path_candidates(name: &str) -> Vec<PathBuf> {
             v.push(PathBuf::from("/usr/bin").join(name));
             v.push(PathBuf::from("/bin").join(name));
         }
+        "xcrun" => v.push(PathBuf::from("/usr/bin/xcrun")),
         _ => {}
     }
     #[cfg(target_os = "macos")]
@@ -365,61 +367,62 @@ fn accessible_socket(p: &Path) -> bool {
         .is_ok()
 }
 
-/// Whether something accepts connections on the socket at `p`. Never waits:
-/// without a listener the connection is refused at once.
+/// Only a refused connection establishes that a socket is stale. Local
+/// errors (permissions, descriptor limits or an overlong path) do not.
 #[cfg(target_os = "macos")]
-fn listening_socket(p: &Path) -> bool {
+fn listening_socket(p: &Path) -> Option<bool> {
     use rustix::net::{AddressFamily, SocketAddrUnix, SocketType, connect, socket};
-    let Ok(addr) = SocketAddrUnix::new(p) else {
-        return false;
-    };
-    let Ok(fd) = socket(AddressFamily::UNIX, SocketType::STREAM, None) else {
-        return false;
-    };
-    if rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC).is_err()
-        || rustix::io::ioctl_fionbio(&fd, true).is_err()
-    {
-        return false;
-    }
+    let addr = SocketAddrUnix::new(p).ok()?;
+    let fd = socket(AddressFamily::UNIX, SocketType::STREAM, None).ok()?;
+    rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC).ok()?;
+    rustix::io::ioctl_fionbio(&fd, true).ok()?;
     loop {
         match connect(&fd, &addr) {
-            Ok(()) | Err(Errno::INPROGRESS | Errno::AGAIN) => return true,
+            Ok(()) | Err(Errno::INPROGRESS | Errno::AGAIN) => return Some(true),
             Err(Errno::INTR) => continue,
-            Err(_) => return false,
+            Err(Errno::CONNREFUSED) => return Some(false),
+            Err(_) => return None,
         }
     }
 }
 
 /// The socket of a daemon on this machine, from those that Docker Desktop,
-/// Colima and OrbStack make.
+/// Colima and OrbStack make, plus whether a daemon was listening on it
+/// (`None` when the socket is absent or not accessible).
 #[cfg(target_os = "macos")]
-fn local_socket(home: Option<&Path>) -> PathBuf {
+fn local_socket(home: Option<&Path>) -> (PathBuf, Option<bool>) {
     let mut candidates = vec![PathBuf::from(DEFAULT_DOCKER_SOCKET)];
     if let Some(h) = home.filter(|h| h.is_absolute() && h.to_str().is_some()) {
         candidates.push(h.join(".docker/run/docker.sock"));
         candidates.push(h.join(".colima/default/docker.sock"));
         candidates.push(h.join(".orbstack/run/docker.sock"));
     }
-    pick_socket(&candidates).unwrap_or_else(|| PathBuf::from(DEFAULT_DOCKER_SOCKET))
+    pick_socket(&candidates).unwrap_or_else(|| (PathBuf::from(DEFAULT_DOCKER_SOCKET), None))
 }
 
 /// The first of `candidates` a daemon listens on, so that a stale Docker
 /// Desktop socket does not hide a running Colima or OrbStack; else the first
 /// accessible one, else the first there is.
 #[cfg(target_os = "macos")]
-fn pick_socket(candidates: &[PathBuf]) -> Option<PathBuf> {
-    let existing: Vec<&PathBuf> = candidates.iter().filter(|p| is_socket(p)).collect();
-    existing
-        .iter()
-        .find(|p| accessible_socket(p) && listening_socket(p))
-        .or_else(|| existing.iter().find(|p| accessible_socket(p)))
-        .or_else(|| existing.first())
-        .map(|p| (*p).clone())
+fn pick_socket(candidates: &[PathBuf]) -> Option<(PathBuf, Option<bool>)> {
+    let mut existing = None;
+    let mut accessible = None;
+    for p in candidates.iter().filter(|p| is_socket(p)) {
+        existing.get_or_insert(p);
+        if accessible_socket(p) {
+            let listening = listening_socket(p);
+            if listening == Some(true) {
+                return Some((p.clone(), listening));
+            }
+            accessible.get_or_insert((p.clone(), listening));
+        }
+    }
+    accessible.or_else(|| existing.map(|p| (p.clone(), None)))
 }
 
 #[cfg(not(target_os = "macos"))]
-fn local_socket(_: Option<&Path>) -> PathBuf {
-    PathBuf::from(DEFAULT_DOCKER_SOCKET)
+fn local_socket(_: Option<&Path>) -> (PathBuf, Option<bool>) {
+    (PathBuf::from(DEFAULT_DOCKER_SOCKET), None)
 }
 
 /// The Docker socket diskwhy uses: `DOCKER_HOST`, else the active
@@ -443,21 +446,30 @@ impl DockerSocket {
 }
 
 fn docker_socket_from(env: &DockerEnv) -> DockerSocket {
-    let path = match env.endpoint() {
-        Endpoint::Unix(path) => path,
+    let (path, listening) = match env.endpoint() {
+        // Explicit endpoints are only contacted on demand.
+        Endpoint::Unix(path) => (path, None),
         Endpoint::Local => local_socket(env.home.as_deref()),
         Endpoint::Unusable(what) => {
             return DockerSocket {
                 path: what,
                 exists: false,
                 accessible: false,
+                listening: None,
             };
         }
     };
+    socket_status(path, listening)
+}
+
+fn socket_status(path: PathBuf, listening: Option<bool>) -> DockerSocket {
+    let exists = is_socket(&path);
+    let accessible = exists && listening != Some(false) && accessible_socket(&path);
     DockerSocket {
-        exists: is_socket(&path),
-        accessible: accessible_socket(&path),
         path: path.to_string_lossy().into_owned(),
+        exists,
+        accessible,
+        listening: listening.filter(|_| exists),
     }
 }
 
@@ -611,7 +623,8 @@ mod tests {
                 "journalctl",
                 "apt-get",
                 "snap",
-                "dpkg-query"
+                "dpkg-query",
+                "xcrun"
             ]
         );
         assert_eq!(d.detectors.len(), CATALOG.len());
@@ -825,17 +838,85 @@ mod tests {
         drop(stale_fd);
         let candidates = [p("missing"), p("file"), p("stale"), p("live")];
         assert_eq!(pick_socket(&candidates[..2]), None);
-        assert_eq!(pick_socket(&candidates), Some(p("stale")));
+        assert_eq!(pick_socket(&candidates), Some((p("stale"), Some(false))));
         let _live = UnixListener::bind(p("live")).unwrap();
         assert!(
-            !listening_socket(&p("stale")),
+            listening_socket(&p("stale")) == Some(false),
             "stale socket should not be listening"
         );
         assert!(
-            listening_socket(&p("live")),
+            listening_socket(&p("live")) == Some(true),
             "live socket should be listening"
         );
-        assert_eq!(pick_socket(&candidates), Some(p("live")));
+        assert_eq!(pick_socket(&candidates), Some((p("live"), Some(true))));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_bound_socket_without_a_listener_is_not_accessible() {
+        use rustix::net::{AddressFamily, SocketAddrUnix, SocketType, bind, socket};
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("stale.sock");
+        // Bind without `listen()` so a concurrent test thread forking between
+        // `socket()` and `FD_CLOEXEC` cannot keep this stale socket listening.
+        let fd = socket(AddressFamily::UNIX, SocketType::STREAM, None).unwrap();
+        rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC).unwrap();
+        bind(&fd, &SocketAddrUnix::new(&p).unwrap()).unwrap();
+        drop(fd);
+        let (path, listening) = pick_socket(std::slice::from_ref(&p)).unwrap();
+        let stale = socket_status(path, listening);
+        assert_eq!(
+            (stale.exists, stale.accessible, stale.listening),
+            (true, false, Some(false))
+        );
+    }
+
+    #[test]
+    fn explicit_unix_socket_is_not_connected_eagerly() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("explicit.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&p).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let host = format!("unix://{}", p.display());
+        let s = docker_socket_from(&docker_env(t.path(), &host, ""));
+        assert_eq!((s.exists, s.accessible, s.listening), (true, true, None));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "explicit DOCKER_HOST must not be connected during discovery"
+        );
+        let missing_host = format!("unix://{}", t.path().join("missing.sock").display());
+        let missing = docker_socket_from(&docker_env(t.path(), &missing_host, ""));
+        assert_eq!(
+            (missing.exists, missing.accessible, missing.listening),
+            (false, false, None)
+        );
+    }
+
+    #[test]
+    fn a_stopped_docker_socket_is_reported_as_not_listening() {
+        let mut c = crate::detect::tests::ctx(&[("docker", Some("/usr/bin/docker"), None)]);
+        c.docker_socket = DockerSocket {
+            path: "/var/run/docker.sock".into(),
+            exists: true,
+            accessible: false,
+            listening: Some(false),
+        };
+        for name in ["docker-image", "docker-logs"] {
+            let info = CATALOG.iter().find(|d| d.name == name).unwrap();
+            let (status, detail) = availability(info, &c);
+            assert_eq!(status, DetectorAvailability::Unavailable, "{name}");
+            assert_eq!(
+                detail, "no Docker daemon is listening on /var/run/docker.sock",
+                "{name}"
+            );
+        }
+        // Without `listening`, an inaccessible socket keeps the old detail.
+        c.docker_socket.listening = None;
+        let info = CATALOG.iter().find(|d| d.name == "docker-image").unwrap();
+        let (status, detail) = availability(info, &c);
+        assert_eq!(status, DetectorAvailability::Unavailable);
+        assert_eq!(detail, "cannot access Docker socket /var/run/docker.sock");
     }
 
     #[cfg(target_os = "macos")]

@@ -49,6 +49,7 @@ fn ctx(home: &Path) -> DetectContext {
             path: "/var/run/docker.sock".into(),
             exists: true,
             accessible: true,
+            listening: None,
         },
         docker: Source::fixed(snapshot()),
         cancel: Default::default(),

@@ -38,6 +38,7 @@ fn ctx_with(git: Option<&str>, docker: std::sync::Arc<Source>) -> DetectContext 
             path: "/nonexistent".into(),
             exists: false,
             accessible: false,
+            listening: None,
         },
         docker,
         cancel: Default::default(),

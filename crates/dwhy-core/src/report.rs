@@ -1451,6 +1451,11 @@ pub struct DockerSocket {
     pub path: String,
     pub exists: bool,
     pub accessible: bool,
+    /// Whether a daemon accepts connections on the socket (macOS only; absent
+    /// elsewhere, and in reports written before it existed). `Some(false)` with
+    /// `accessible: false` means the socket file is there but no daemon listens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listening: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
