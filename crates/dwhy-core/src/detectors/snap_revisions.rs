@@ -1,6 +1,6 @@
 //! `snap-revisions`: disabled (non-current) revisions of installed snaps,
-//! each removed with `snap remove --revision=<rev> <name>`. Root only (the
-//! catalog's `Needs::RootAnd`).
+//! advice only. See the Snap revisions decision in `docs/DESIGN.md` for
+//! the removal race and its implications for plans and apply.
 //!
 //! The revisions come from snapd's REST API, `GET /v2/snaps?select=all` on
 //! `/run/snapd.socket` (read-only, like the Docker Engine API GETs): JSON
@@ -14,28 +14,12 @@
 //! exactly one revision is `active` and the others `installed`, and its type
 //! is `app`, `base`, `os` or `snapd`. A snap with no active revision
 //! (`snap disable`) is left alone: snapd lets `--revision` remove the current
-//! revision of an inactive snap. Kernel and gadget snaps are left to a
-//! kernel detector: their revisions are what the device boots and falls
-//! back to.
+//! revision of an inactive snap. Kernel and gadget snaps are out of scope
+//! because their revisions can affect boot and fallback.
 //!
-//! What `snap remove --revision` does (snapd 2.78, `overlord/snapstate`):
-//! `removeTasks` refuses the active revision while another remains ("cannot
-//! remove active revision"); with more than one revision it runs only
-//! `removeInactiveRevision`, the tasks snapd's own refresh uses to drop
-//! revisions beyond `refresh.retain`, and takes no automatic snapshot
-//! (`AutomaticSnapshot` is only for the last revision of an app). The
-//! policies' `CanRemove` allow any named revision, except that on a device
-//! booting the model's base, kernel or core, `boot.InUse` refuses one the
-//! bootloader uses. `clear-snap` (`doClearSnapData`, `backend.RemoveSnapData`)
-//! deletes `/var/snap/<name>/<rev>`, `/root/snap/<name>/<rev>` and each
-//! user's `~/snap/<name>/<rev>`, keeping the `common` directories while
-//! another revision remains; `discard-snap` (`backend.RemoveSnapFiles`)
-//! stops the mount at `/snap/<name>/<rev>` and removes
-//! `/var/lib/snapd/snaps/<name>_<rev>.snap`.
-//!
-//! Only that `.snap` file counts: the data directories are small, lie
-//! elsewhere and are not counted, and the mount is another filesystem. The
-//! file counts when removing it frees its inode:
+//! The estimate covers only the `.snap` file. The data directories lie
+//! elsewhere, and the mount is another filesystem. The file counts when
+//! removing the revision would let snapd free the inode:
 //!
 //! - it has no other link; or
 //! - its only other link is an entry in snapd's download cache
@@ -58,22 +42,19 @@
 //! node), the cache directory is opened the same way on the same device,
 //! entries are `fstatat`ed without following symlinks, and only regular
 //! files on that device count.
-//!
-//! The finding is `review`: `snap revert` can no longer go back to the
-//! revision, and its data copy goes with it.
 
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rustix::fs::{AtFlags, Mode, Stat};
 use serde::Deserialize;
 
 use super::dir::{DIR_FLAGS, entries, is_regular, subdir};
-use crate::detect::{Candidate, DetectContext, Detector, age, finding_id, rfc3339, shell_quote};
+use crate::detect::{Candidate, DetectContext, Detector, age, finding_id, rfc3339};
 use crate::report::{Action, ActionKind, FileIdentity, Finding, Recovery, Tier};
 use crate::scan::{mtime, nlink};
 use crate::tree::ScanTree;
@@ -133,6 +114,14 @@ impl SnapRevisions {
     /// The directory holding the `.snap` files the findings name.
     pub fn snaps_dir(&self) -> PathBuf {
         self.root.join("snaps")
+    }
+
+    /// Recover the instance and revision for process checks from the
+    /// measured filename. An instance key can itself follow an underscore.
+    pub(crate) fn instance_revision(path: &Path) -> Option<(&str, &str)> {
+        let file = path.file_name()?.to_str()?.strip_suffix(".snap")?;
+        let (name, rev) = file.rsplit_once('_')?;
+        (valid_instance_name(name) && valid_revision(rev)).then_some((name, rev))
     }
 
     fn fetch(&self) -> Result<Vec<u8>, String> {
@@ -305,7 +294,6 @@ impl Detector for SnapRevisions {
         let mut cache: Option<HashSet<(u64, u64)>> = None;
         let cutoff = ctx.now - SnapRevisions::CACHE_MAX_AGE_DAYS * 86_400;
 
-        let snap = ctx.tool_command("snap").unwrap_or_else(|| "snap".into());
         let mut out = Vec::new();
         for d in disabled {
             let file = file_name(&d.name, &d.revision);
@@ -333,7 +321,7 @@ impl Detector for SnapRevisions {
                 continue;
             }
             let path = snaps_dir.join(&file);
-            out.push(self.candidate(ctx, &snap, &d, path, &st, bytes, freed));
+            out.push(self.candidate(ctx, &d, path, &st, bytes, freed));
         }
         out.sort_by(|a, b| a.path().cmp(b.path()));
         Ok(out)
@@ -341,11 +329,9 @@ impl Detector for SnapRevisions {
 }
 
 impl SnapRevisions {
-    #[allow(clippy::too_many_arguments)]
     fn candidate(
         &self,
         ctx: &DetectContext,
-        snap: &str,
         d: &Disabled,
         path: PathBuf,
         st: &Stat,
@@ -354,17 +340,9 @@ impl SnapRevisions {
     ) -> Candidate {
         let (name, rev) = (d.name.as_str(), d.revision.as_str());
         let path_s = path.to_string_lossy().into_owned();
-        let argv = vec![
-            snap.to_string(),
-            "remove".into(),
-            format!("--revision={rev}"),
-            name.to_string(),
-        ];
-        let text = argv
-            .iter()
-            .map(|a| shell_quote(a))
-            .collect::<Vec<_>>()
-            .join(" ");
+        let text = format!(
+            "Check `snap list --all {name}` and leave cleanup to snapd on refresh. If {rev} becomes the last revision, removing it can uninstall {name}."
+        );
         let mut reason = format!(
             "disabled revision {rev} of snap {name} (active revision {}): {} ({}), written {} ago",
             d.active,
@@ -373,19 +351,17 @@ impl SnapRevisions {
             age(ctx.now, mtime(st)),
         );
         match freed {
-            Freed::Now => reason.push_str(&format!(
-                "; nothing else links to it, so `{text}` frees it"
-            )),
+            Freed::Now => reason.push_str("; nothing else links to it"),
             Freed::CacheCleanup => reason.push_str(&format!(
-                "; its only other link is in snapd's download cache and is over {} days old, so once `{text}` removes the file, snapd frees it at its next cache cleanup (daily, when snapd starts, or after a download)",
+                "; its only other link is in snapd's download cache and is over {} days old, so after revision removal snapd frees it at its next cache cleanup (daily, when snapd starts, or after a download)",
                 SnapRevisions::CACHE_MAX_AGE_DAYS
             )),
         }
         reason.push_str(&format!(
-            "; the removal also unmounts /snap/{name}/{rev} and deletes the revision's data directories (/var/snap/{name}/{rev} and each user's ~/snap/{name}/{rev}), which are not counted"
+            "; removal would also unmount /snap/{name}/{rev} and delete the revision's data directories (/var/snap/{name}/{rev} and each user's ~/snap/{name}/{rev}), which are not counted"
         ));
         let mut cost = format!(
-            "`snap revert {name}` can no longer return to revision {rev}, and the copy of the snap's data kept for that revision is deleted"
+            "Removing revision {rev} would delete its data and prevent `snap revert {name}` from returning to it"
         );
         if rev.starts_with('x') {
             cost.push_str("; the revision was installed from a local file, so getting it back needs that .snap file");
@@ -412,9 +388,9 @@ impl SnapRevisions {
             reason,
             guards: Vec::new(),
             action: Action {
-                kind: ActionKind::Command,
+                kind: ActionKind::Advice,
                 text,
-                argv: Some(argv),
+                argv: None,
             },
             recovery: Recovery { cost, how: None },
             path: path_s,

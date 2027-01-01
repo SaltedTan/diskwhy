@@ -1,5 +1,6 @@
-//! Guards check proposed removals and return pass, warn or block with
-//! evidence. See the Guards decision in docs/DESIGN.md.
+//! Guards return pass, warn or block with evidence for proposed removals
+//! and findings inspected by `explain`. See the Guards decision in
+//! `docs/DESIGN.md`.
 //!
 //! For a filesystem finding:
 //!
@@ -69,10 +70,11 @@
 //! guards do not apply to `apt-cache` either (`apt-get clean` removes only
 //! apt's cache files), but process guards do: `apt` and `dpkg` hold
 //! `archives/lock` open while they work. Git guards do not apply to
-//! `snap-revisions` or `old-kernels` (`apt-get remove --purge` removes only the
-//! packages' files); the process guards do, on the modules directory and
+//! `old-kernels` because `apt-get remove --purge` removes only the
+//! packages' files. Their process guards check the modules directory and
 //! the version's `/usr/src/linux-headers-*` and `linux-tools` directories,
-//! so a DKMS build or a `perf` running from them blocks.
+//! so a DKMS build or a `perf` running from them blocks. See the Snap
+//! revisions decision for the diagnostics on `snap-revisions` findings.
 //!
 //! Identities are checked again at this boundary, before any git state is
 //! read: a finding root or repository that is no longer the directory the
@@ -466,7 +468,7 @@ pub(crate) fn ownership_block<'a>(
         || (f.action.kind == ActionKind::Command
             && matches!(
                 f.detector.as_str(),
-                "apt-cache" | "journald" | "old-kernels" | "snap-revisions"
+                "apt-cache" | "journald" | "old-kernels"
             ))
     {
         return None;
@@ -493,11 +495,9 @@ pub(crate) fn ownership_block<'a>(
 /// versions, whose repositories are the tools' own checkouts (Cargo's git
 /// dependencies, uv's source builds, VS Code's servers).
 ///
-/// Nor to `journald`, `apt-cache`, `snap-revisions` and `old-kernels`:
-/// the vacuum removes only archived journal files, `apt-get clean` only
-/// apt's own cache files, `snap remove --revision` only snapd's files for
-/// that revision and `apt-get remove --purge` only the kernel packages'
-/// files, so none of them can touch a repository.
+/// Nor to `journald`, `apt-cache` and `old-kernels`, whose cleanup commands
+/// operate on files managed by their respective tools. `snap-revisions`
+/// has only diagnostic checks.
 pub(crate) fn git_guarded(f: &Finding) -> bool {
     !matches!(
         f.detector.as_str(),
@@ -536,8 +536,7 @@ struct ProcessRoots {
 /// are checked too: inside the instance's mount namespace snap-confine
 /// maps its directories onto `/snap/<name>` and `/var/snap/<name>`, which
 /// is what its processes show. The name and revision come from the
-/// action's argv (`snap remove --revision=<rev> <name>`), which the
-/// detector built from names it validated.
+/// validated filename so `explain` can check advice-only findings.
 ///
 /// A `base` or `os` revision can provide the app's root or runtime bind
 /// mounts whose paths carry no `/snap/<base>/<rev>` prefix.
@@ -556,16 +555,8 @@ fn process_roots(f: &Finding, root: &Path) -> ProcessRoots {
     if f.detector != "snap-revisions" {
         return roots;
     }
-    let argv = f.action.argv.as_deref().unwrap_or_default();
-    let rev = argv.iter().find_map(|a| a.strip_prefix("--revision="));
-    let name = argv.last();
-    let safe =
-        |s: &str| !s.is_empty() && s != "." && s != ".." && !s.contains('/') && !s.contains('\0');
-    if let (Some(rev), Some(name)) = (rev, name)
-        && safe(rev)
-        && safe(name)
-    {
-        let names = std::iter::once(name.as_str()).chain(name.split_once('_').map(|(n, _)| n));
+    if let Some((name, rev)) = crate::detectors::SnapRevisions::instance_revision(root) {
+        let names = std::iter::once(name).chain(name.split_once('_').map(|(n, _)| n));
         for n in names {
             for base in SNAP_MOUNT_DIRS.into_iter().chain(["/var/snap"]) {
                 roots.paths.push(Path::new(base).join(n).join(rev));

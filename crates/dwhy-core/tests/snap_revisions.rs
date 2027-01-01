@@ -16,9 +16,11 @@ use std::path::{Path, PathBuf};
 use dwhy_core::apply::{self, Policy};
 use dwhy_core::detect::{self, DetectContext, Detector, finding_id, rfc3339};
 use dwhy_core::detectors::SnapRevisions;
-use dwhy_core::guard::{Proc, Processes};
+use dwhy_core::guard::{self, Proc, Processes};
 use dwhy_core::plan::{self, Selection};
-use dwhy_core::report::{ActionKind, ApplyOutcome, Finding, GuardStatus, PlanScan, Tier};
+use dwhy_core::report::{
+    Action, ActionKind, ApplyOutcome, Finding, FindingsSummary, GuardStatus, PlanScan, Tier,
+};
 
 const MIB: usize = 1 << 20;
 const FIXTURE: &str = include_str!("data/snapd-snaps-all.json");
@@ -131,16 +133,15 @@ fn finds_disabled_revisions_snapd_lists_and_removing_frees() {
         assert_eq!(f.bytes, allocated(p));
         assert_eq!(f.last_modified, Some(rfc3339(mtime(p))));
         assert!(f.guards.is_empty());
-        assert_eq!(f.action.kind, ActionKind::Command);
+        assert_eq!(f.action.kind, ActionKind::Advice);
+        assert_eq!(f.action.argv, None);
+        assert!(f.action.text.contains("last revision"));
+        assert!(!f.is_reclaimable());
         assert_eq!(f.recovery.how, None);
     }
 
     let firefox = &found[2];
-    assert_eq!(
-        firefox.action.argv.as_deref().unwrap(),
-        ["snap", "remove", "--revision=9057", "firefox"]
-    );
-    assert_eq!(firefox.action.text, "snap remove --revision=9057 firefox");
+    assert!(firefox.action.text.contains("snap list --all firefox"));
     assert!(
         firefox.reason.starts_with(&format!(
             "disabled revision 9057 of snap firefox (active revision 9137): {dir}/firefox_9057.snap ("
@@ -148,13 +149,7 @@ fn finds_disabled_revisions_snapd_lists_and_removing_frees() {
         "{}",
         firefox.reason
     );
-    assert!(
-        firefox.reason.contains(
-            "nothing else links to it, so `snap remove --revision=9057 firefox` frees it"
-        ),
-        "{}",
-        firefox.reason
-    );
+    assert!(firefox.reason.contains("nothing else links to it"));
     assert!(
         firefox.reason.contains("/var/snap/firefox/9057") && firefox.reason.contains("not counted"),
         "{}",
@@ -164,16 +159,12 @@ fn finds_disabled_revisions_snapd_lists_and_removing_frees() {
         firefox
             .recovery
             .cost
-            .starts_with("`snap revert firefox` can no longer return to revision 9057"),
+            .contains("prevent `snap revert firefox`"),
         "{}",
         firefox.recovery.cost
     );
 
     let core22 = &found[0];
-    assert_eq!(
-        core22.action.argv.as_deref().unwrap(),
-        ["snap", "remove", "--revision=2955", "core22"]
-    );
     assert!(
         core22
             .reason
@@ -234,14 +225,9 @@ fn local_revisions_and_instance_names() {
             format!("{d}/mytool_x1.snap")
         ]
     );
-    assert_eq!(
-        found[0].action.argv.as_deref().unwrap(),
-        ["snap", "remove", "--revision=10", "hello_foo"]
-    );
-    assert_eq!(
-        found[1].action.argv.as_deref().unwrap(),
-        ["snap", "remove", "--revision=x1", "mytool"]
-    );
+    assert!(found[0].action.text.contains("snap list --all hello_foo"));
+    assert!(found[1].action.text.contains("snap list --all mytool"));
+    assert!(found.iter().all(Finding::is_advice));
     assert!(
         found[1]
             .recovery
@@ -466,58 +452,9 @@ fn disabled_base_mount_identity_guards_follow_the_listed_snap_type() {
 
         if is_base {
             fs::write(&mountinfo, &base_root).unwrap();
-            let id = found[0].id.clone();
-            let selection = Selection {
-                tier: None,
-                select: vec![id.clone()],
-                free: None,
-            };
-            let scan = PlanScan {
-                roots: vec![b.to_string_lossy().into_owned()],
-                one_filesystem: true,
-                detectors: None,
-            };
-            let plan_with = |procs| {
-                plan::build(
-                    found.clone(),
-                    &selection,
-                    &tree,
-                    &cx,
-                    procs,
-                    "host".into(),
-                    scan.clone(),
-                )
-                .unwrap()
-            };
-            assert_eq!(plan_with(&mounts_only).blocked.len(), 1);
-            let plan = plan_with(&Processes::default());
-            let plan = serde_json::from_slice(&serde_json::to_vec(&plan).unwrap()).unwrap();
-            let policy = Policy {
-                confirm: vec![id],
-                ..Policy::default()
-            };
-            let fresh = det.detect(&tree, &cx).unwrap();
-            let idle = apply::evaluate(
-                &plan,
-                fresh.clone(),
-                &tree,
-                &cx,
-                &Processes::default(),
-                &policy,
-            );
-            assert!(idle[0].ready(), "{:?}", idle[0].item);
-            let checks = apply::evaluate(&plan, fresh, &tree, &cx, &mounts_only, &policy);
-            assert_eq!(
-                checks[0].item.outcome,
-                ApplyOutcome::Skipped,
-                "{:?}",
-                checks[0].item
-            );
-            assert!(checks[0].item.guards.iter().any(|g| {
-                g.name == "in-use-open"
-                    && g.status == GuardStatus::Block
-                    && g.detail.contains("filesystem root")
-            }));
+            let guard = open_guard(check(&mounts_only));
+            assert_eq!(guard.status, GuardStatus::Block);
+            assert!(guard.detail.contains("filesystem root"));
         }
 
         symlink(&mount, pid_dir.join("root")).unwrap();
@@ -572,20 +509,10 @@ fn a_parallel_instance_running_from_its_disabled_revision_blocks() {
     let det = SnapRevisions::with_listing(snapd_root(&b), Ok(body.as_bytes().to_vec()));
     let tree = scan_tree(&b);
     let cx = root_ctx();
-    let plan_with = |open: &str| {
-        let found = det.detect(&tree, &cx).unwrap();
-        assert_eq!(
-            found[0].action.argv.as_deref().unwrap(),
-            ["snap", "remove", "--revision=9057", "firefox_work"]
-        );
-        let id = found[0].id.clone();
-        plan::build(
-            found,
-            &Selection {
-                tier: None,
-                select: vec![id],
-                free: None,
-            },
+    let check = |open: &str| {
+        let mut found = det.detect(&tree, &cx).unwrap();
+        guard::check(
+            &mut found,
             &tree,
             &cx,
             &Processes {
@@ -599,14 +526,8 @@ fn a_parallel_instance_running_from_its_disabled_revision_blocks() {
                 unreadable: 0,
                 ..Processes::default()
             },
-            "host".into(),
-            PlanScan {
-                roots: vec![b.to_string_lossy().into_owned()],
-                one_filesystem: true,
-                detectors: None,
-            },
-        )
-        .unwrap()
+        );
+        found.remove(0)
     };
 
     // Inside the instance's namespace snap-confine maps /snap/firefox_work
@@ -617,41 +538,61 @@ fn a_parallel_instance_running_from_its_disabled_revision_blocks() {
         "/var/snap/firefox/9057/.mozilla/lock",
         "/snap/firefox_work/9057/usr/lib/firefox/libxul.so",
     ] {
-        let plan = plan_with(open);
-        assert!(plan.items.is_empty(), "{open}: {plan:?}");
-        let g = plan.blocked[0]
+        let finding = check(open);
+        assert_eq!(finding.tier, Tier::Blocked, "{open}: {finding:?}");
+        let g = finding
             .guards
             .iter()
             .find(|g| g.name == "in-use-open")
             .unwrap();
         assert_eq!(g.status, GuardStatus::Block, "{open}");
     }
-    assert_eq!(
-        plan_with("/snap/firefox/9137/usr/lib/firefox/libxul.so")
-            .items
-            .len(),
-        1
-    );
+    assert!(check("/snap/firefox/9137/usr/lib/firefox/libxul.so").is_advice());
 }
 
 #[test]
-fn action_uses_the_resolved_command() {
+fn advice_is_excluded_from_reclaimable_bytes_and_plans() {
     let (_t, b) = base();
     populated(&b);
-    let cx = ctx(true, vec![tool("snap", None, Some("/usr/bin/snap"))]);
-    let found = detector(&b).detect(&scan_tree(&b), &cx).unwrap();
-    let f = found
-        .iter()
-        .find(|f| f.path.ends_with("firefox_9057.snap"))
+    let cx = root_ctx();
+    let tree = scan_tree(&b);
+    let found = detector(&b).detect(&tree, &cx).unwrap();
+    let summary = FindingsSummary::from_findings(&found);
+    assert_eq!(summary.reclaimable_bytes, 0);
+    assert_eq!(summary.by_tier.review.advice_count as usize, found.len());
+
+    for entry in [&found[0].id, &found[0].path] {
+        let selection = Selection {
+            select: vec![entry.clone()],
+            ..Default::default()
+        };
+        let err = plan::select(found.clone(), &selection).unwrap_err();
+        assert!(err.contains("only advice"), "{err}");
+    }
+    for tier in [Tier::Regenerable, Tier::Review] {
+        let plan = plan::build(
+            found.clone(),
+            &Selection {
+                tier: Some(tier),
+                free: Some(1),
+                ..Default::default()
+            },
+            &tree,
+            &cx,
+            &Processes::default(),
+            "host".into(),
+            PlanScan {
+                roots: vec![b.to_string_lossy().into_owned()],
+                one_filesystem: true,
+                detectors: None,
+            },
+        )
         .unwrap();
-    assert_eq!(
-        f.action.argv.as_deref().unwrap(),
-        ["/usr/bin/snap", "remove", "--revision=9057", "firefox"]
-    );
-    assert_eq!(
-        f.action.text,
-        "/usr/bin/snap remove --revision=9057 firefox"
-    );
+        assert!(plan.items.is_empty());
+        assert_eq!(plan.bytes, 0);
+        let goal = plan.goal.unwrap();
+        assert!(!goal.met && goal.higher_tiers.is_empty());
+    }
 }
 
 #[test]
@@ -847,47 +788,18 @@ fn a_snaps_dir_under_a_non_utf8_name_is_blocked() {
 }
 
 #[test]
-fn plan_and_apply_remove_one_revision_and_skip_it_once_reverted() {
+fn explain_guards_still_check_the_file_mount_and_data_paths() {
     let (_t, b) = base();
-    let (_bin, bin) = base();
-    let out = bin.join("argv");
-    let Some(script) = system::fake_tool("snap", &bin, &out) else {
-        return;
-    };
     populated(&b);
     let file = snaps(&b).join("firefox_9057.snap");
-    let cx = ctx(
-        true,
-        vec![tool("snap", None, Some(script.to_str().unwrap()))],
-    );
-    let det = detector(&b);
+    let cx = root_ctx();
     let tree = scan_tree(&b);
-    let found = det.detect(&tree, &cx).unwrap();
-    let id = found
-        .iter()
-        .find(|f| f.path == file.to_str().unwrap())
-        .unwrap()
-        .id
-        .clone();
-    let plan_with = |procs: &Processes| {
-        plan::build(
-            det.detect(&tree, &cx).unwrap(),
-            &Selection {
-                tier: None,
-                select: vec![id.clone()],
-                free: None,
-            },
-            &tree,
-            &cx,
-            procs,
-            "host".into(),
-            PlanScan {
-                roots: vec![b.to_string_lossy().into_owned()],
-                one_filesystem: true,
-                detectors: None,
-            },
-        )
-        .unwrap()
+    let found = detector(&b).detect(&tree, &cx).unwrap();
+    let firefox = found.iter().find(|f| Path::new(&f.path) == file).unwrap();
+    let check = |procs: &Processes| {
+        let mut finding = firefox.clone();
+        guard::check(std::slice::from_mut(&mut finding), &tree, &cx, procs);
+        finding
     };
 
     // A process with the .snap file open: blocked.
@@ -902,9 +814,9 @@ fn plan_and_apply_remove_one_revision_and_skip_it_once_reverted() {
         unreadable: 0,
         ..Processes::default()
     };
-    let plan = plan_with(&busy);
-    assert!(plan.items.is_empty(), "{plan:?}");
-    let g = plan.blocked[0]
+    let finding = check(&busy);
+    assert_eq!(finding.tier, Tier::Blocked);
+    let g = finding
         .guards
         .iter()
         .find(|g| g.name == "in-use-open")
@@ -933,14 +845,14 @@ fn plan_and_apply_remove_one_revision_and_skip_it_once_reverted() {
             unreadable: 0,
             ..Processes::default()
         };
-        let plan = plan_with(&running);
-        assert!(plan.items.is_empty(), "{cwd} {open}: {plan:?}");
+        let finding = check(&running);
+        assert_eq!(finding.tier, Tier::Blocked, "{cwd} {open}: {finding:?}");
         assert!(
-            plan.blocked[0]
+            finding
                 .guards
                 .iter()
                 .any(|g| g.name.starts_with("in-use") && g.status == GuardStatus::Block),
-            "{cwd} {open}: {plan:?}"
+            "{cwd} {open}: {finding:?}"
         );
     }
 
@@ -961,90 +873,91 @@ fn plan_and_apply_remove_one_revision_and_skip_it_once_reverted() {
         unreadable: 0,
         ..Processes::default()
     };
-    assert_eq!(plan_with(&other).items.len(), 1);
+    let finding = check(&other);
+    assert!(finding.is_advice());
+    assert!(finding.guards.iter().all(|g| !g.name.starts_with("git")));
 
-    let idle = Processes::default();
-    let plan = plan_with(&idle);
-    assert_eq!(plan.items.len(), 1, "{plan:?}");
-    let planned = &plan.items[0];
-    assert_eq!(planned.finding.tier, Tier::Review);
-    let names: Vec<&str> = planned
-        .finding
-        .guards
-        .iter()
-        .map(|g| g.name.as_str())
-        .collect();
-    assert!(names.contains(&"in-use-open"), "{names:?}");
-    assert!(names.iter().all(|n| !n.starts_with("git")), "{names:?}");
-    let md = fs::symlink_metadata(&file).unwrap();
-    assert_eq!(
-        (planned.fingerprint.dev, planned.fingerprint.inode),
-        (Some(md.dev()), Some(md.ino()))
+    fs::rename(&file, b.join("moved.snap")).unwrap();
+    write(&file, 2 * MIB, 50);
+    let changed = check(&Processes::default());
+    assert!(
+        changed
+            .guards
+            .iter()
+            .any(|g| { g.name == "changed-since-scan" && g.status == GuardStatus::Block })
     );
-    assert_eq!(planned.fingerprint.newest_mtime, Some(md.mtime()));
+}
 
-    let evaluate = |det: &SnapRevisions, policy: &Policy| {
-        let tree = scan_tree(&b);
-        let fresh = det.detect(&tree, &cx).unwrap();
-        apply::evaluate(&plan, fresh, &tree, &cx, &idle, policy)
+#[test]
+fn apply_skips_a_confirmed_legacy_snap_command_even_while_still_disabled() {
+    let (_t, b) = base();
+    let (_bin, bin) = base();
+    let out = bin.join("argv");
+    let Some(script) = system::fake_tool("snap", &bin, &out) else {
+        return;
     };
-    // A review item: refused without --confirm.
-    let checks = evaluate(&det, &Policy::default());
-    assert_eq!(checks[0].item.outcome, ApplyOutcome::Refused);
+    fs::remove_file(&out).unwrap(); // fake_tool ran a warm-up
+    let file = snaps(&b).join("firefox_9057.snap");
+    write(&file, 2 * MIB, 50);
+    let script = script.to_str().unwrap();
+    let cx = ctx(true, vec![tool("snap", None, Some(script))]);
+    let tree = scan_tree(&b);
+    let det = detector(&b);
+    let mut legacy = det.detect(&tree, &cx).unwrap().remove(0);
+    let id = legacy.id.clone();
+    legacy.action = Action {
+        kind: ActionKind::Command,
+        text: format!("{script} remove --revision=9057 firefox"),
+        argv: Some(vec![
+            script.into(),
+            "remove".into(),
+            "--revision=9057".into(),
+            "firefox".into(),
+        ]),
+    };
+    let idle = Processes::default();
+    let plan = plan::build(
+        vec![legacy],
+        &Selection {
+            select: vec![id.clone()],
+            ..Default::default()
+        },
+        &tree,
+        &cx,
+        &idle,
+        "host".into(),
+        PlanScan {
+            roots: vec![b.to_string_lossy().into_owned()],
+            one_filesystem: true,
+            detectors: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(plan.items.len(), 1);
+    let plan = serde_json::from_slice(&serde_json::to_vec(&plan).unwrap()).unwrap();
     let confirmed = Policy {
-        confirm: vec![id.clone()],
+        confirm: vec![id],
         ..Policy::default()
     };
 
-    // `snap revert firefox` since the plan: 9057 is active, 9137 disabled.
-    let mut reverted: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
-    for e in reverted["result"].as_array_mut().unwrap() {
-        if e["name"] == "firefox" {
-            let active = e["revision"] == "9057";
-            e["status"] = (if active { "active" } else { "installed" }).into();
-        }
-    }
-    let reverted = serde_json::to_vec(&reverted).unwrap();
-    let after_revert = SnapRevisions::with_listing(snapd_root(&b), Ok(reverted));
-    let checks = evaluate(&after_revert, &confirmed);
-    assert_eq!(
-        checks[0].item.outcome,
-        ApplyOutcome::Skipped,
-        "{}",
-        checks[0].item.detail
-    );
-    assert!(
-        checks[0].item.detail.starts_with("gone"),
-        "{}",
-        checks[0].item.detail
-    );
-
-    // The file replaced since the plan (another inode at the path).
-    fs::rename(&file, b.join("moved.snap")).unwrap();
-    write(&file, 2 * MIB, 50);
-    let checks = evaluate(&det, &confirmed);
-    assert_eq!(checks[0].item.outcome, ApplyOutcome::Skipped);
-    fs::remove_file(&file).unwrap();
-    fs::rename(b.join("moved.snap"), &file).unwrap();
-
-    let mut checks = evaluate(&det, &confirmed);
-    assert_eq!(
-        checks[0].item.outcome,
-        ApplyOutcome::WouldRemove,
-        "{}",
-        checks[0].item.detail
-    );
+    // Even a fresh listing with the old revision still disabled cannot
+    // guarantee it will not be the last revision by dispatch time (#113).
+    let fresh = det.detect(&tree, &cx).unwrap();
+    let mut checks = apply::evaluate(&plan, fresh, &tree, &cx, &idle, &confirmed);
     system::execute(&plan, &mut checks);
-    assert_eq!(
-        checks[0].item.outcome,
-        ApplyOutcome::Removed,
-        "{}",
-        checks[0].item.detail
-    );
-    assert_eq!(
-        fs::read_to_string(&out).unwrap(),
-        "remove\n--revision=9057\nfirefox\n"
-    );
-    // The fake removed nothing.
+    assert!(!out.exists(), "apply invoked the fake snap command");
+    assert!(!checks[0].dispatched);
+    assert_eq!(checks[0].item.outcome, ApplyOutcome::Skipped);
+    assert_eq!(checks[0].item.action.kind, ActionKind::Advice);
     assert!(file.exists());
+
+    // If the revert and removal happened before the rescan, the revision
+    // is now current and the only one installed. It is no longer a finding.
+    let sole = br#"{"type":"sync","status-code":200,"result":[
+        {"name":"firefox","revision":"9057","status":"active","type":"app"}]}"#;
+    let after = SnapRevisions::with_listing(snapd_root(&b), Ok(sole.to_vec()));
+    let fresh = after.detect(&tree, &cx).unwrap();
+    let checks = apply::evaluate(&plan, fresh, &tree, &cx, &idle, &confirmed);
+    assert_eq!(checks[0].item.outcome, ApplyOutcome::Skipped);
+    assert!(checks[0].item.detail.starts_with("gone"));
 }
