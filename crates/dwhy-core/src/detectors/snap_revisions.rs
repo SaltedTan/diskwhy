@@ -1,10 +1,6 @@
 //! `snap-revisions`: disabled (non-current) revisions of installed snaps,
-//! advice only. Root only (the catalog's `Needs::RootAnd`).
-//!
-//! snapd treats removing the last revision as a full uninstall. Another
-//! client can revert and remove the other revision after any check we
-//! make. Until snapd can enforce a revision-only operation atomically,
-//! never offer a removal command (#113).
+//! advice only. See the Snap revisions decision in `docs/DESIGN.md` for
+//! the removal race and its implications for plans and apply.
 //!
 //! The revisions come from snapd's REST API, `GET /v2/snaps?select=all` on
 //! `/run/snapd.socket` (read-only, like the Docker Engine API GETs): JSON
@@ -18,28 +14,12 @@
 //! exactly one revision is `active` and the others `installed`, and its type
 //! is `app`, `base`, `os` or `snapd`. A snap with no active revision
 //! (`snap disable`) is left alone: snapd lets `--revision` remove the current
-//! revision of an inactive snap. Kernel and gadget snaps are left to a
-//! kernel detector: their revisions are what the device boots and falls
-//! back to.
+//! revision of an inactive snap. Kernel and gadget snaps are out of scope
+//! because their revisions can affect boot and fallback.
 //!
-//! What `snap remove --revision` does (snapd 2.78, `overlord/snapstate`):
-//! `removeTasks` refuses the active revision while another remains ("cannot
-//! remove active revision"); with more than one revision it runs only
-//! `removeInactiveRevision`, the tasks snapd's own refresh uses to drop
-//! revisions beyond `refresh.retain`, and takes no automatic snapshot
-//! (`AutomaticSnapshot` is only for the last revision of an app). The
-//! policies' `CanRemove` allow any named revision, except that on a device
-//! booting the model's base, kernel or core, `boot.InUse` refuses one the
-//! bootloader uses. `clear-snap` (`doClearSnapData`, `backend.RemoveSnapData`)
-//! deletes `/var/snap/<name>/<rev>`, `/root/snap/<name>/<rev>` and each
-//! user's `~/snap/<name>/<rev>`, keeping the `common` directories while
-//! another revision remains; `discard-snap` (`backend.RemoveSnapFiles`)
-//! stops the mount at `/snap/<name>/<rev>` and removes
-//! `/var/lib/snapd/snaps/<name>_<rev>.snap`.
-//!
-//! Only that `.snap` file counts: the data directories are small, lie
-//! elsewhere and are not counted, and the mount is another filesystem. The
-//! file counts when removing it frees its inode:
+//! The estimate covers only the `.snap` file. The data directories lie
+//! elsewhere, and the mount is another filesystem. The file counts when
+//! removing the revision would let snapd free the inode:
 //!
 //! - it has no other link; or
 //! - its only other link is an entry in snapd's download cache
@@ -62,9 +42,6 @@
 //! node), the cache directory is opened the same way on the same device,
 //! entries are `fstatat`ed without following symlinks, and only regular
 //! files on that device count.
-//!
-//! The finding is `review`: `snap revert` can no longer go back to the
-//! revision, and its data copy goes with it.
 
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;

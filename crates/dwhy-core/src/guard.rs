@@ -1,5 +1,6 @@
-//! Guards check proposed removals and return pass, warn or block with
-//! evidence. See the Guards decision in docs/DESIGN.md.
+//! Guards return pass, warn or block with evidence for proposed removals
+//! and findings inspected by `explain`. See the Guards decision in
+//! `docs/DESIGN.md`.
 //!
 //! For a filesystem finding:
 //!
@@ -69,10 +70,11 @@
 //! guards do not apply to `apt-cache` either (`apt-get clean` removes only
 //! apt's cache files), but process guards do: `apt` and `dpkg` hold
 //! `archives/lock` open while they work. Git guards do not apply to
-//! `snap-revisions` or `old-kernels` (`apt-get remove --purge` removes only the
-//! packages' files); the process guards do, on the modules directory and
+//! `old-kernels` because `apt-get remove --purge` removes only the
+//! packages' files. Their process guards check the modules directory and
 //! the version's `/usr/src/linux-headers-*` and `linux-tools` directories,
-//! so a DKMS build or a `perf` running from them blocks.
+//! so a DKMS build or a `perf` running from them blocks. See the Snap
+//! revisions decision for the diagnostics on `snap-revisions` findings.
 //!
 //! Identities are checked again at this boundary, before any git state is
 //! read: a finding root or repository that is no longer the directory the
@@ -493,11 +495,9 @@ pub(crate) fn ownership_block<'a>(
 /// versions, whose repositories are the tools' own checkouts (Cargo's git
 /// dependencies, uv's source builds, VS Code's servers).
 ///
-/// Nor to `journald`, `apt-cache`, `snap-revisions` and `old-kernels`:
-/// the vacuum removes only archived journal files, `apt-get clean` only
-/// apt's own cache files, Snap findings are advice only, and
-/// `apt-get remove --purge` removes only the kernel packages'
-/// files, so none of them can touch a repository.
+/// Nor to `journald`, `apt-cache` and `old-kernels`, whose cleanup commands
+/// operate on files managed by their respective tools. `snap-revisions`
+/// has only diagnostic checks.
 pub(crate) fn git_guarded(f: &Finding) -> bool {
     !matches!(
         f.detector.as_str(),

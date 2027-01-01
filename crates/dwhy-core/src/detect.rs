@@ -228,7 +228,7 @@ pub fn availability(info: &DetectorInfo, ctx: &DetectContext) -> (DetectorAvaila
     }
 }
 
-/// One kind of reclaimable thing.
+/// Recognises one kind of disk usage and reports findings about it.
 pub trait Detector: Send + Sync {
     /// Must match a [`CATALOG`] entry.
     fn name(&self) -> &'static str;
