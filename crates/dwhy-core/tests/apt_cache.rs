@@ -56,21 +56,26 @@ fn pinned_argv(apt_get: &str, path: &str) -> Vec<String> {
 #[test]
 fn finds_what_apt_get_clean_removes_and_nothing_else() {
     let (_t, b) = base();
+    let non_utf8 = common::supports_non_utf8(&b);
     let c = cache_root(&b);
     let a = c.join("archives");
-    let removed = [
+    let mut removed = vec![
         a.join("vim_9.1.0016-1ubuntu7_amd64.deb"),
         a.join("libfoo-dbgsym_1.0_amd64.ddeb"),
         // apt-get clean removes every file in archives/, not just packages.
         a.join("notes.txt"),
-        a.join(OsStr::from_bytes(b"raw-\xff.deb")),
+    ];
+    if non_utf8 {
+        removed.push(a.join(OsStr::from_bytes(b"raw-\xff.deb")));
+    }
+    removed.extend([
         a.join(".hidden"),
         a.join("partial/bash_5.2.21-2ubuntu4_amd64.deb"),
         c.join("pkgcache.bin"),
         c.join("srcpkgcache.bin"),
         // Left by an interrupted cache build.
         c.join("pkgcache.bin.Xa3_b-9"),
-    ];
+    ]);
     for (i, p) in removed.iter().enumerate() {
         write(p, MIB, 3 + i as u64);
     }
@@ -102,9 +107,10 @@ fn finds_what_apt_get_clean_removes_and_nothing_else() {
     assert_eq!(f.bytes, removed.iter().map(|p| allocated(p)).sum::<u64>());
     // The newest is the first, 3 days old.
     assert_eq!(f.last_modified, Some(rfc3339(mtime(&removed[0]))));
+    let packages = if non_utf8 { 6 } else { 5 };
     assert!(
         f.reason.starts_with(&format!(
-            "6 downloaded package files and 3 binary package cache files in {path} ("
+            "{packages} downloaded package files and 3 binary package cache files in {path} ("
         )),
         "{}",
         f.reason

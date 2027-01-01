@@ -32,7 +32,7 @@ The demo verifies the [M3 acceptance criterion](DESIGN.md#mvp-milestones) with a
 
 ## How to run it
 
-The demo needs Docker Engine 28 or later for the isolated bridge, Docker Compose, and a local copy of `postgres:16-alpine` on the daemon. Docker and `dwhy` use `/var/run/docker.sock` by default or the absolute Unix socket URL set in `DOCKER_HOST` (for example, `unix:///run/user/1000/docker.sock`), regardless of the active Docker context. With `DWHY_DOCKER_E2E=1` and an unsupported `DOCKER_HOST` (empty, not UTF-8, or not `unix:///...`), the test fails before contacting Docker. If the selected socket is inaccessible, the test fails.
+The demo needs Docker Engine 28 or later for the isolated bridge, Docker Compose, and a local copy of `postgres:16-alpine` on the daemon. Docker and `dwhy` use the absolute Unix socket URL set in `DOCKER_HOST` (for example, `unix:///run/user/1000/docker.sock`). Without it they use the active Docker context's Unix socket, or `/var/run/docker.sock` when no context is active. With `DWHY_DOCKER_E2E=1` and an unsupported `DOCKER_HOST` (empty, not UTF-8, or not `unix:///...`), the test fails before contacting Docker. If the selected socket is inaccessible, the test fails.
 
 The demo takes about 6 minutes. It is `#[ignore]`d and also returns at once unless `DWHY_DOCKER_E2E=1` is set. The WAL demo is disabled in normal test runs and in CI.
 

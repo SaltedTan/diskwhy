@@ -2,7 +2,7 @@
 
 **Why is my disk filling up, and what is safe to remove?**
 
-`diskwhy` (binary `dwhy`) is a Rust tool for Linux dev boxes and servers, used over ssh. It finds what is big **and what is growing**, explains each item, checks whether it is safe to delete against live system state, and removes it the way the owning tool would. It ships one engine with three interfaces:
+`diskwhy` (binary `dwhy`) helps you investigate disk usage on Linux dev boxes and servers over ssh. It also runs on [macOS](#macos). It shows what's big **and what's growing**, explains why, and checks live system state before cleanup. Where possible, it uses the owning tool's cleanup command. One Rust engine powers three interfaces.
 
 - an **interactive TUI** for people (`dwhy`, `dwhy tui`; built with ratatui, usable over ssh at 80×24)
 - a **JSON CLI** (`diskwhy/v1`) for scripts and agents built around *scan → plan → apply*, where an agent can apply a plan only within the tier policy you set
@@ -33,7 +33,7 @@ A plain `du` browser (`gdu`, `ncdu`) shows what is big right now, not what is gr
 
 ## Installation
 
-`dwhy` and `dwhy-mcp` are static Linux binaries with zero runtime dependencies. Optional tools (`git`, `docker`, `cargo`, `go`, `uv`, etc.) are detected automatically; missing tools disable only the detectors or probes that need them (`dwhy doctor` shows what is active).
+Linux releases include static `dwhy` and `dwhy-mcp` binaries with no runtime dependencies. On macOS, [build from source with Cargo](#cargo-linux-and-macos). Run `dwhy doctor` to see which optional tools, detectors and probes are available.
 
 ### Prebuilt static binaries (Linux x86_64 and aarch64)
 
@@ -59,34 +59,31 @@ This example is for x86_64 Linux. Set `VERSION` to the release tag, and on aarch
 
 The agent skill is in `skills/diskwhy/` inside the extracted directory. To use it, copy that directory into your agent's skills directory.
 
-### Cargo (`cargo install`)
+### Cargo (Linux and macOS)
 
-Requires Rust 1.88+ (2024 edition).
+Use Rust 1.88+ (2024 edition). On macOS, install Apple's Command Line Tools with `xcode-select --install` if you don't already have them or Xcode.
 
-From Git:
-
-```sh
-cargo install --git https://github.com/SaltedTan/diskwhy --locked dwhy-cli
-```
-
-From a local checkout:
+To install from a checkout, run these commands at the repository root. The second installs the optional MCP server.
 
 ```sh
 cargo install --path crates/dwhy-cli --locked
+cargo install --path crates/dwhy-mcp --locked
 ```
 
-The MCP server is a separate binary (`dwhy-mcp`), so `dwhy` itself stays synchronous with no async runtime:
+To build both binaries without installing them, run `cargo build --locked --release`. Look for `dwhy` and `dwhy-mcp` in `target/release/`.
+
+You can also install directly from Git.
 
 ```sh
+cargo install --git https://github.com/SaltedTan/diskwhy --locked dwhy-cli
 cargo install --git https://github.com/SaltedTan/diskwhy --locked dwhy-mcp
 ```
 
 *(Releases ship via GitHub Releases and `cargo install --git`; crates.io publishing is deferred.)*
 
-### Building from source
+### Static Linux builds
 
 ```sh
-cargo build --locked --release                                                             # target/release/dwhy and dwhy-mcp
 cargo build --locked --release --target x86_64-unknown-linux-musl -p dwhy-cli -p dwhy-mcp  # static x86_64 binaries
 cargo build --locked --release --target aarch64-unknown-linux-musl -p dwhy-cli -p dwhy-mcp # static aarch64 binaries (uses rust-lld)
 ```
@@ -120,6 +117,22 @@ dwhy doctor
 # 6. Quickstart for AI agents and scripts, matched to the installed version
 dwhy guide
 ```
+
+## macOS
+
+Start with `dwhy scan ~` as your usual user. To focus on developer caches, run `dwhy scan ~/Library --detectors user-cache`.
+
+- **Caches.** `user-cache` checks the macOS locations for Homebrew, pip, Go, pnpm, Yarn and Playwright. It also checks `~/Library/Developer/CoreSimulator/Caches`, leaving simulator devices alone. The default Homebrew cache (`~/Library/Caches/Homebrew`) is regenerable. A custom `HOMEBREW_CACHE` gets advice only because it may contain unrelated files.
+- **Xcode and Trash.** Xcode DerivedData and the native Trash (`~/.Trash` and your Trash on mounted volumes) get advice only. Plans leave them out. Check Swift package checkouts for local edits and save any test results you need. Trash age is an estimate based on modification times. Emptying the Trash in Finder affects every mounted volume.
+- **Access.** macOS privacy controls (TCC) can block access to Mail, Messages and other protected directories even with `sudo`. Check `scan.unreadable` in the JSON report. Your terminal may need Full Disk Access under **System Settings → Privacy & Security**. Cleanup also stops on volumes that ignore file ownership (`noowners`).
+- **iCloud Drive.** Scans skip the contents of evicted files and directories (`SF_DATALESS`) without downloading them. Evicted directories appear as `dataless` in the unreadable list. Cleanup is blocked if a target contains these placeholders.
+- **APFS.** Copy-on-write clones can each report the same shared blocks in `st_blocks`, so a cleanup may free less than estimated. Local snapshots and purgeable space can contribute to unaccounted space. Run `tmutil listlocalsnapshots /` to list local Time Machine snapshots.
+
+### Docker on macOS
+
+`dwhy` uses local Unix sockets. It checks `DOCKER_HOST` first, then `DOCKER_CONTEXT`, then `currentContext` in Docker's `config.json`. With no selection or the `default` context, it checks `/var/run/docker.sock` and the usual Docker Desktop, Colima and OrbStack sockets. An unknown context or unusable explicit endpoint disables Docker checks without switching daemons. Run `dwhy doctor` to see the selected socket.
+
+Docker stores container logs inside its Linux VM, so `docker-logs` cannot inspect them from the Mac. Pruning frees space inside the VM. You may need to compact its disk image before macOS shows more free space. The `journald`, `apt-cache`, `snap-revisions` and `old-kernels` detectors are for Linux hosts.
 
 ## Usage
 
@@ -162,7 +175,7 @@ Both `dwhy` and `dwhy tui` open the current directory by default. Supply paths a
   - `git-worktree` (`review`; locked ones `blocked`) — linked worktrees untouched for 14 days (`git worktree remove`, never `--force`) and prunable missing worktrees (`git worktree prune`).
   - `stale-tree` (`review`) — directories untouched for 7 days in `~/scratch`, `~/tmp`, `~/.t3/scratch`, `~/.t3/scratch-*`, any directory containing a `.dwhy-scratch` file, or `[scratch] paths` from the [policy config](#policy-config) (which can also set the age).
   - `tool-versions` (`rebuildable`) — old rustup toolchains, uv/pyenv Pythons, nvm/fnm Node versions, `~/sdk` Go SDKs, VS Code Server versions, and old Claude Code, Codex and T3 runtime versions not active, pinned, in use by a running process, or newest.
-  - `trash` (`review`; `blocked` if anything was trashed in the last 7 days) — home trash and mount-root `.Trash-<uid>`/`.Trash/<uid>`.
+  - `trash` — freedesktop home trash and mount-root `.Trash-<uid>`/`.Trash/<uid>` are `review`, or `blocked` if anything was trashed in the last 7 days. Native [macOS Trash](#macos) is advice only and uses the most recent modification for the 7-day check.
   - `docker-image`, `docker-container`, `docker-volume` (`review`) and `docker-build-cache` (`regenerable` for cache unused ≥ 7 days) — queried via the Docker Engine API Unix socket. A volume removal requires an explicit zero reference count, no attached containers and a valid creation time.
   - `journald` (`review`; root only, needs `journalctl`) — archived systemd journal files in `/var/log/journal` started 14+ days ago, vacuumed with `journalctl --directory /var/log/journal --vacuum-time=14d`. Each such file goes whole, entries from the last 14 days in it included; active journals and archived files started in the last 14 days stay.
   - `apt-cache` (`regenerable`; root only, needs `apt-get`) — downloaded packages in `/var/cache/apt/archives` (and `archives/partial`) and apt's binary package caches, removed with `apt-get clean` pinned to `/var/cache/apt`. Blocked while `apt` or `dpkg` holds the cache open; reports nothing if `archives/` or `archives/partial/` is a symlink or not a plain directory.

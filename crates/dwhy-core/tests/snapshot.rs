@@ -21,7 +21,10 @@ const DAY: i64 = 86_400;
 /// A fake mount table in which `root` is a filesystem's mount point.
 fn table_with_mount_at(root: &Path) -> MountTable {
     let dev = fs::metadata(root).unwrap().dev();
-    let (ma, mi) = (rustix::fs::major(dev), rustix::fs::minor(dev));
+    let (ma, mi) = (
+        dwhy_core::fsutil::dev_major(dev),
+        dwhy_core::fsutil::dev_minor(dev),
+    );
     MountTable::parse(&format!(
         "1 0 {ma}:{mi} / {} rw shared:1 - ext4 /dev/fake rw\n",
         root.display()

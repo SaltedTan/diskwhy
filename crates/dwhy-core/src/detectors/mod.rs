@@ -20,6 +20,7 @@ use std::io::Read;
 use std::path::Path;
 
 use crate::detect::{Detector, shell_quote};
+use crate::fsutil::is_dataless;
 use crate::report::{Action, ActionKind};
 use crate::units::human;
 
@@ -92,8 +93,14 @@ pub fn registry() -> Vec<Box<dyn Detector>> {
 }
 
 /// Reads at most `limit` bytes of a regular file without following a symlink.
+/// `None` for one whose contents are not on this disk.
 pub(crate) fn read_head(path: &Path, limit: usize) -> Option<Vec<u8>> {
     use rustix::fs::{Mode, OFlags};
+    crate::fsutil::never_materialize();
+    // Reading an evicted iCloud file would download it.
+    if cfg!(target_os = "macos") && is_dataless(&rustix::fs::lstat(path).ok()?) {
+        return None;
+    }
     let fd = rustix::fs::open(
         path,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
@@ -101,7 +108,9 @@ pub(crate) fn read_head(path: &Path, limit: usize) -> Option<Vec<u8>> {
     )
     .ok()?;
     let st = rustix::fs::fstat(&fd).ok()?;
-    if rustix::fs::FileType::from_raw_mode(st.st_mode) != rustix::fs::FileType::RegularFile {
+    if rustix::fs::FileType::from_raw_mode(st.st_mode) != rustix::fs::FileType::RegularFile
+        || is_dataless(&st)
+    {
         return None;
     }
     let mut buf = Vec::with_capacity(limit.min(4096));

@@ -55,6 +55,7 @@ use serde::Deserialize;
 
 use super::dir::{DIR_FLAGS, entries, is_regular, subdir};
 use crate::detect::{Candidate, DetectContext, Detector, age, finding_id, rfc3339};
+use crate::fsutil::stat_dev;
 use crate::report::{Action, ActionKind, FileIdentity, Finding, Recovery, Tier};
 use crate::scan::{mtime, nlink};
 use crate::tree::ScanTree;
@@ -288,7 +289,7 @@ impl Detector for SnapRevisions {
         };
         let dev = node.dev;
         let snaps = match subdir(&root, b"snaps", dev) {
-            Some(Some((fd, st))) if (st.st_dev, st.st_ino) == (node.dev, node.ino) => fd,
+            Some(Some((fd, st))) if (stat_dev(&st), st.st_ino) == (node.dev, node.ino) => fd,
             _ => return Ok(Vec::new()),
         };
         let mut cache: Option<HashSet<(u64, u64)>> = None;
@@ -302,7 +303,7 @@ impl Detector for SnapRevisions {
                 OsStr::from_bytes(file.as_bytes()),
                 AtFlags::SYMLINK_NOFOLLOW,
             ) {
-                Ok(st) if is_regular(&st) && st.st_dev == dev => st,
+                Ok(st) if is_regular(&st) && stat_dev(&st) == dev => st,
                 _ => continue,
             };
             let freed = match nlink(&st) {
@@ -310,7 +311,7 @@ impl Detector for SnapRevisions {
                 2 if mtime(&st) < cutoff
                     && cache
                         .get_or_insert_with(|| self.cache_inodes(tree, &root, dev))
-                        .contains(&(st.st_dev, st.st_ino)) =>
+                        .contains(&(stat_dev(&st), st.st_ino)) =>
                 {
                     Freed::CacheCleanup
                 }
@@ -372,7 +373,7 @@ impl SnapRevisions {
         let finding = Finding {
             snap_type: Some(d.kind.clone()),
             file_identity: Some(FileIdentity {
-                dev: st.st_dev,
+                dev: stat_dev(st),
                 ino: st.st_ino,
                 mtime: mtime(st),
             }),
@@ -408,7 +409,7 @@ impl SnapRevisions {
         };
         if let Some(id) = tree.find(&self.root.join("cache")) {
             let n = tree.node(id);
-            if (n.dev, n.ino) != (st.st_dev, st.st_ino) {
+            if (n.dev, n.ino) != (stat_dev(&st), st.st_ino) {
                 return HashSet::new();
             }
         }
@@ -416,7 +417,7 @@ impl SnapRevisions {
             .unwrap_or_default()
             .into_iter()
             .filter(|(_, st)| is_regular(st))
-            .map(|(_, st)| (st.st_dev, st.st_ino))
+            .map(|(_, st)| (stat_dev(&st), st.st_ino))
             .collect()
     }
 }

@@ -11,7 +11,7 @@ publish = false
 repository = "https://github.com/SaltedTan/diskwhy"
 homepage = "https://github.com/SaltedTan/diskwhy"
 readme = "README.md"
-keywords = ["disk", "cleanup", "du", "tui", "linux"]
+keywords = ["disk", "cleanup", "tui", "linux", "macos"]
 categories = ["command-line-utilities", "filesystem"]
 
 [workspace.dependencies]

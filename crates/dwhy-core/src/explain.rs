@@ -151,7 +151,7 @@ pub fn walk_for(abs: &Path, mounts: &MountTable, context: &[(PathBuf, usize)]) -
     if !md.is_dir() {
         return itself(None);
     }
-    match parent_md.and_then(|_| std::fs::read_dir(parent)) {
+    match parent_md.and_then(|_| crate::fsutil::read_dir(parent)) {
         Ok(_) => Walk::Above {
             dir: parent.to_path_buf(),
             note: context_note,
@@ -201,7 +201,7 @@ fn usable_context(abs: &Path, dev: u64, root: &Path, mounts: &MountTable) -> Res
             return Err(format!("{} is a mount point", dir.display()));
         }
     }
-    std::fs::read_dir(root)
+    crate::fsutil::read_dir(root)
         .map(|_| ())
         .map_err(|e| format!("cannot open it: {e}"))
 }

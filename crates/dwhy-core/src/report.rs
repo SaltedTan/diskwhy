@@ -410,6 +410,9 @@ pub enum UnreadableReason {
     /// The directory could be listed, but `entries_unknown` of its entries could not be
     /// `lstat`ed (typically: readable but not searchable, no `x` bit).
     EntriesDenied,
+    /// The directory's entries are not on this disk (macOS: evicted from iCloud), and
+    /// listing it would download them. They take no space here.
+    Dataless,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1442,6 +1445,9 @@ pub struct DoctorReport {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DockerSocket {
+    /// The socket's path. When `DOCKER_HOST` or the active Docker context names
+    /// something else (`tcp://…`) or cannot be resolved, what it names or why, and
+    /// `exists` is false.
     pub path: String,
     pub exists: bool,
     pub accessible: bool,

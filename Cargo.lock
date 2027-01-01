@@ -449,6 +449,7 @@ version = "0.3.0"
 dependencies = [
  "flate2",
  "insta",
+ "libc",
  "rayon",
  "rustix",
  "serde",
@@ -480,6 +481,7 @@ dependencies = [
  "dwhy-core",
  "insta",
  "ratatui",
+ "rustix",
  "signal-hook 0.4.6",
  "tempfile",
  "unicode-segmentation",

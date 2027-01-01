@@ -265,8 +265,8 @@ fn disabled_base_mount_identity_guards_follow_the_listed_snap_type() {
         let mountinfo = pid_dir.join("mountinfo");
         let host_mountinfo = proc_dir.join("self/mountinfo");
         let m = fs::metadata(&mount).unwrap();
-        let major = rustix::fs::major(m.dev());
-        let minor = rustix::fs::minor(m.dev());
+        let major = dwhy_core::fsutil::dev_major(m.dev());
+        let minor = dwhy_core::fsutil::dev_minor(m.dev());
         let other_minor = minor ^ 1;
         let host_revision = format!(
             "25 1 {major}:{minor} / {} ro - squashfs /dev/loop1 ro\n",

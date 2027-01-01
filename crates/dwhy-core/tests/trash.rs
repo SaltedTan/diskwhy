@@ -81,7 +81,8 @@ fn home_trash(home: &Path) -> PathBuf {
 #[test]
 fn old_home_trash_is_review() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let t = trash(
         &home_trash(home),
         &[("a.iso", 2 * MB, 40), ("b.tar", MB, 10)],
@@ -113,7 +114,8 @@ fn old_home_trash_is_review() {
 #[test]
 fn recent_item_blocks_the_whole_trash() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     trash(
         &home_trash(home),
         &[
@@ -143,7 +145,8 @@ fn gate_boundary() {
         (TRASH_RECENT_DAYS as u64 - 1, Tier::Blocked),
     ] {
         let home = tempfile::tempdir().unwrap();
-        let home = home.path();
+        let home = fs::canonicalize(home.path()).unwrap();
+        let home = home.as_path();
         trash(&home_trash(home), &[("x", 2 * MB, days)]);
         assert_eq!(detect(home)[0].tier, tier, "{days} days");
     }
@@ -152,7 +155,8 @@ fn gate_boundary() {
 #[test]
 fn xdg_data_home_moves_the_home_trash() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let data = home.join("data");
     let t = trash(&data.join("Trash"), &[("x", 2 * MB, 30)]);
     trash(&home_trash(home), &[("y", 2 * MB, 30)]);
@@ -163,7 +167,8 @@ fn xdg_data_home_moves_the_home_trash() {
 #[test]
 fn mount_root_trashes() {
     let base = tempfile::tempdir().unwrap();
-    let base = base.path();
+    let base = fs::canonicalize(base.path()).unwrap();
+    let base = base.as_path();
     let home = base.join("home");
     fs::create_dir_all(&home).unwrap();
     let disk = base.join("disk");
@@ -195,7 +200,8 @@ fn mount_root_trashes() {
 #[test]
 fn missing_or_bad_dates_fall_back_to_the_record_mtime() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let t = home_trash(home);
     file(&t.join("files/x"), 2 * MB);
     fs::create_dir_all(t.join("info")).unwrap();
@@ -225,7 +231,8 @@ fn missing_or_bad_dates_fall_back_to_the_record_mtime() {
 #[test]
 fn trash_without_records_is_review() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let t = home_trash(home);
     file(&t.join("files/orphan"), 2 * MB);
     let found = detect(home);
@@ -241,7 +248,8 @@ fn trash_without_records_is_review() {
 #[test]
 fn a_symlinked_info_dir_is_not_followed() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let elsewhere = trash(&home.join("elsewhere"), &[("x", 10, 30), ("y", 10, 40)]);
     let t = home_trash(home);
     file(&t.join("files/z"), 2 * MB);
@@ -259,12 +267,14 @@ fn a_symlinked_info_dir_is_not_followed() {
 #[test]
 fn small_or_unscanned_trash_is_ignored() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     trash(&home_trash(home), &[("x", 1000, 30)]);
     assert_eq!(paths(&detect(home)), Vec::<String>::new());
 
     let home2 = tempfile::tempdir().unwrap();
-    let home2 = home2.path();
+    let home2 = fs::canonicalize(home2.path()).unwrap();
+    let home2 = home2.as_path();
     trash(&home_trash(home2), &[("x", 2 * MB, 30)]);
     let other = home2.join("code");
     file(&other.join("f"), 10);
@@ -277,7 +287,8 @@ fn small_or_unscanned_trash_is_ignored() {
 #[test]
 fn a_symlinked_home_trash_is_not_followed() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let real = trash(&home.join("elsewhere"), &[("x", 2 * MB, 30)]);
     fs::create_dir_all(home.join(".local/share")).unwrap();
     symlink(&real, home_trash(home)).unwrap();
@@ -287,7 +298,7 @@ fn a_symlinked_home_trash_is_not_followed() {
 #[test]
 fn paths_are_shell_quoted() {
     let base = tempfile::tempdir().unwrap();
-    let home = base.path().join("it's me");
+    let home = fs::canonicalize(base.path()).unwrap().join("it's me");
     let t = trash(&home_trash(&home), &[("x", 2 * MB, 30)]);
     let found = detect(&home);
     assert_eq!(
@@ -299,7 +310,8 @@ fn paths_are_shell_quoted() {
 #[test]
 fn run_with_via_the_registry() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     trash(&home_trash(home), &[("x", 2 * MB, 30)]);
     let tree = scan_tree(home);
     let only = vec!["trash".to_string()];
@@ -312,4 +324,113 @@ fn run_with_via_the_registry() {
     if std::env::var_os("XDG_DATA_HOME").is_none() {
         assert_eq!(paths(&found), [s(&home_trash(home))]);
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_home_trash_old_is_review_advice() {
+    let home = tempfile::tempdir().unwrap();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
+    let t = home.join(".Trash");
+    file(&t.join("old.iso"), 2 * MB);
+    common::age_tree(&t, 30);
+    let found = detect(home);
+    assert_eq!(paths(&found), [s(&t)]);
+    let f = &found[0];
+    assert_eq!(f.detector, "trash");
+    assert_eq!(f.tier, Tier::Review);
+    assert!(f.guards.is_empty());
+    assert_eq!(f.action.kind, ActionKind::Advice);
+    assert!(
+        f.action.text.contains("Trash in Finder"),
+        "{}",
+        f.action.text
+    );
+    assert!(
+        f.reason.contains("last changed about 30 days ago")
+            && f.reason.contains("does not record when"),
+        "{}",
+        f.reason
+    );
+    assert!(
+        f.action.text.contains("every mounted volume"),
+        "{}",
+        f.action.text
+    );
+    assert!(!f.recovery.cost.contains("gio"), "{}", f.recovery.cost);
+    assert!(
+        f.recovery.cost.contains("gone for good"),
+        "{}",
+        f.recovery.cost
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_home_trash_recent_entry_blocks() {
+    let home = tempfile::tempdir().unwrap();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
+    let t = home.join(".Trash");
+    file(&t.join("old.iso"), 2 * MB);
+    common::age_tree(&t, 30);
+    file(&t.join("new.iso"), 10);
+    let found = detect(home);
+    assert_eq!(paths(&found), [s(&t)]);
+    let f = &found[0];
+    assert_eq!(f.tier, Tier::Blocked);
+    assert_eq!(f.guards.len(), 1);
+    assert_eq!(f.guards[0].name, "recent-delete");
+    assert_eq!(f.guards[0].status, GuardStatus::Block);
+    assert!(f.reason.contains("not offered yet"), "{}", f.reason);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_trashed_folder_named_info_does_not_date_the_macos_trash() {
+    let (_t, base) = common::base();
+    let home = base.join("home");
+    let disk = base.join("disk");
+    for t in [
+        home.join(".Trash"),
+        disk.join(".Trashes").join(UID.to_string()),
+    ] {
+        file(&t.join("new.iso"), 2 * MB);
+        let record = t.join("info/old.trashinfo");
+        fs::create_dir_all(record.parent().unwrap()).unwrap();
+        fs::write(
+            &record,
+            format!("[Trash Info]\nPath=x\nDeletionDate={}\n", date(400)),
+        )
+        .unwrap();
+        // A folder with a record's name, too.
+        fs::create_dir(t.join("info/older.trashinfo")).unwrap();
+    }
+    let found = detect_with(&base, &home, &[], &[&disk]);
+    assert_eq!(found.len(), 2);
+    for f in &found {
+        assert_eq!(f.tier, Tier::Blocked, "{}", f.reason);
+        assert_eq!(f.guards[0].name, "recent-delete");
+        assert!(!f.reason.contains("item"), "{}", f.reason);
+        assert!(!f.reason.contains("400 days"), "{}", f.reason);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_mount_trashes_directory_is_detected() {
+    let base = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(base.path()).unwrap();
+    let base = base.as_path();
+    let home = base.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let disk = base.join("disk");
+    let t = disk.join(".Trashes").join(UID.to_string());
+    file(&t.join("x.iso"), 2 * MB);
+    common::age_tree(&t, 30);
+    let found = detect_with(base, &home, &[], &[&disk]);
+    assert_eq!(paths(&found), [s(&t)]);
+    assert_eq!(found[0].action.kind, ActionKind::Advice);
+    assert_eq!(found[0].tier, Tier::Review);
 }

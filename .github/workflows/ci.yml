@@ -29,6 +29,18 @@ jobs:
       - name: Check formatting, lints, tests and crate packaging
         run: bash .github/scripts/check.sh
 
+  macos:
+    name: fmt, clippy, test (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting, lints, tests and crate packaging
+        run: bash .github/scripts/check.sh
+
   musl:
     name: static build (${{ matrix.target }})
     runs-on: ubuntu-latest

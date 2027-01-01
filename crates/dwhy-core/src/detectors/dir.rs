@@ -5,8 +5,10 @@ use std::mem::MaybeUninit;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 
-use rustix::fs::{AtFlags, FileType, Mode, OFlags, RawDir, Stat};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat};
 use rustix::io::Errno;
+
+use crate::fsutil::{RawDir, stat_dev};
 
 pub(super) const DIR_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
@@ -24,7 +26,7 @@ pub(super) fn subdir(dir: &OwnedFd, name: &[u8], dev: u64) -> Option<Option<(Own
         Err(Errno::NOENT) => return Some(None),
         Err(_) => return None,
     };
-    if FileType::from_raw_mode(st.st_mode) != FileType::Directory || st.st_dev != dev {
+    if FileType::from_raw_mode(st.st_mode) != FileType::Directory || stat_dev(&st) != dev {
         return None;
     }
     let fd = rustix::fs::openat(dir, name, DIR_FLAGS, Mode::empty()).ok()?;
@@ -48,7 +50,7 @@ pub(super) fn entries(dir: &OwnedFd, dev: u64) -> Option<Vec<(Vec<u8>, Stat)>> {
     let mut out = Vec::with_capacity(names.len());
     for n in names {
         match rustix::fs::statat(dir, OsStr::from_bytes(&n), AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(st) if st.st_dev == dev => out.push((n, st)),
+            Ok(st) if stat_dev(&st) == dev => out.push((n, st)),
             Ok(_) | Err(Errno::NOENT) => {}
             Err(_) => return None,
         }

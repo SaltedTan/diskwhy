@@ -485,7 +485,7 @@ fn not_covered(result: &ScanResult, path: &Path) -> Option<String> {
     if let Some(u) = result
         .unreadable
         .iter()
-        .find(|u| u.reason == UnreadableReason::PermissionDenied && above(&u.path))
+        .find(|u| u.reason != UnreadableReason::EntriesDenied && above(&u.path))
     {
         return Some(format!(
             "the rescan could not read {}",
@@ -800,7 +800,9 @@ fn coverage_marks(result: &ScanResult) -> HashMap<NodeId, Mark> {
     for u in &result.unreadable {
         if let Some(id) = tree.find(&u.path) {
             let mark = match u.reason {
-                UnreadableReason::PermissionDenied => PermissionMark::Unreadable,
+                UnreadableReason::PermissionDenied | UnreadableReason::Dataless => {
+                    PermissionMark::Unreadable
+                }
                 UnreadableReason::EntriesDenied => PermissionMark::EntriesDenied(u.entries_unknown),
             };
             marks.entry(id).or_default().permission = Some(mark);

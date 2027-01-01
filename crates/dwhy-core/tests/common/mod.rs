@@ -1,6 +1,7 @@
 //! Filesystem fixtures shared by the core integration suites.
 
 pub mod git;
+mod non_utf8;
 pub mod project;
 pub mod system;
 
@@ -13,6 +14,8 @@ use dwhy_core::mounts::MountTable;
 use dwhy_core::report::DockerSocket;
 use dwhy_core::scan::{self, Progress, ScanOptions};
 use dwhy_core::tree::ScanTree;
+
+pub use non_utf8::supports_non_utf8;
 
 pub fn ctx() -> DetectContext {
     DetectContext {

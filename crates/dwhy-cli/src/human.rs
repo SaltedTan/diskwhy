@@ -927,6 +927,12 @@ fn render_fs(w: &mut impl Write, r: &ScanReport, fs: &FsReport) -> io::Result<()
         }
     }
     if let Some(cmd) = &fs.rerun {
+        #[cfg(target_os = "macos")]
+        writeln!(
+            w,
+            "  sudo can read more directories, but macOS privacy controls still apply"
+        )?;
+        #[cfg(target_os = "linux")]
         writeln!(w, "  rerun with sudo for a full count:")?;
         writeln!(w, "    {}", command(cmd))?;
     }
@@ -1105,17 +1111,24 @@ pub fn render_doctor(w: &mut impl Write, d: &DoctorReport) -> io::Result<()> {
         d.euid,
         if d.root { " (root)" } else { " (not root)" }
     )?;
-    writeln!(
+    write!(w, "docker      ")?;
+    #[cfg(target_os = "linux")]
+    write!(
         w,
-        "docker      group member: {} · socket {}: {}",
-        if d.docker_group { "yes" } else { "no" },
-        escape_controls(&d.docker_socket.path),
-        match (d.docker_socket.exists, d.docker_socket.accessible) {
+        "group member: {} · ",
+        if d.docker_group { "yes" } else { "no" }
+    )?;
+    let socket = &d.docker_socket;
+    if !socket.exists && !Path::new(&socket.path).is_absolute() {
+        writeln!(w, "{}", escape_controls(&socket.missing_reason()))?;
+    } else {
+        let status = match (socket.exists, socket.accessible) {
             (false, _) => "absent",
             (true, false) => "not accessible",
             (true, true) => "accessible",
-        }
-    )?;
+        };
+        writeln!(w, "socket {}: {status}", escape_controls(&socket.path))?;
+    }
     writeln!(w)?;
     writeln!(w, "tools")?;
     for t in &d.tools {

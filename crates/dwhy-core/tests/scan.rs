@@ -120,19 +120,22 @@ fn hardlinks_go_to_the_smallest_path_component_by_component() {
     fs::hard_link(r.join("x/y/z/f3"), r.join("x/y/f")).unwrap();
     fs::hard_link(r.join("x/y/z/f3"), r.join("x/f2")).unwrap();
     // Non-UTF-8 directory names, which are the same once made lossy:
-    // 0x80 sorts before 0xff.
+    // 0x80 sorts before 0xff. APFS refuses them.
+    let non_utf8 = common::supports_non_utf8(&r);
     let (hi, lo) = (
         r.join(OsStr::from_bytes(b"n\xffdir")),
         r.join(OsStr::from_bytes(b"n\x80dir")),
     );
-    fs::create_dir(&hi).unwrap();
-    fs::create_dir(&lo).unwrap();
-    write_file(&hi.join(OsStr::from_bytes(b"\xfe")), 16 << 10);
-    fs::hard_link(
-        hi.join(OsStr::from_bytes(b"\xfe")),
-        lo.join(OsStr::from_bytes(b"\xfe")),
-    )
-    .unwrap();
+    if non_utf8 {
+        fs::create_dir(&hi).unwrap();
+        fs::create_dir(&lo).unwrap();
+        write_file(&hi.join(OsStr::from_bytes(b"\xfe")), 16 << 10);
+        fs::hard_link(
+            hi.join(OsStr::from_bytes(b"\xfe")),
+            lo.join(OsStr::from_bytes(b"\xfe")),
+        )
+        .unwrap();
+    }
 
     for threads in [1, 4, 16] {
         let res = run(&[&r], &ScanOptions { threads, ..opts() });
@@ -168,16 +171,18 @@ fn hardlinks_go_to_the_smallest_path_component_by_component() {
             assert_eq!(node(&r.join(d)).shared, 0, "{d}");
         }
 
-        let e = alloc(&lo.join(OsStr::from_bytes(b"\xfe")));
-        assert_eq!(node(&lo).direct_allocated, e);
-        assert_eq!(node(&lo).direct_apparent, 16 << 10);
-        assert_eq!(node(&lo).shared, e);
-        assert_eq!(node(&hi).direct_allocated, 0);
-        assert_eq!(node(&hi).total.files, 0);
+        if non_utf8 {
+            let e = alloc(&lo.join(OsStr::from_bytes(b"\xfe")));
+            assert_eq!(node(&lo).direct_allocated, e);
+            assert_eq!(node(&lo).direct_apparent, 16 << 10);
+            assert_eq!(node(&lo).shared, e);
+            assert_eq!(node(&hi).direct_allocated, 0);
+            assert_eq!(node(&hi).total.files, 0);
+        }
 
         assert_eq!(node(&r).shared, 0, "every link is under the root");
-        assert_eq!(res.totals().files, 4);
-        assert_eq!(res.totals().hardlinks_deduped, 4);
+        assert_eq!(res.totals().files, if non_utf8 { 4 } else { 3 });
+        assert_eq!(res.totals().hardlinks_deduped, if non_utf8 { 4 } else { 3 });
         // The directory inode, its entries and its subdirectories add up.
         for i in tree.ids() {
             let p = tree.path(i);
@@ -340,7 +345,8 @@ fn bench_large_hardlinked_tree() {
 #[test]
 fn hardlinks_across_roots_are_counted_once() {
     let t = tempfile::tempdir().unwrap();
-    let (a, b) = (t.path().join("a"), t.path().join("b"));
+    let root = fs::canonicalize(t.path()).unwrap();
+    let (a, b) = (root.join("a"), root.join("b"));
     fs::create_dir(&a).unwrap();
     fs::create_dir(&b).unwrap();
     write_file(&a.join("f"), 64 << 10);
@@ -401,8 +407,9 @@ fn hardlinks_kept_alive_elsewhere_are_not_freeable() {
 #[test]
 fn symlinks_are_never_followed() {
     let t = tempfile::tempdir().unwrap();
-    let outside = t.path().join("outside");
-    let root = t.path().join("root");
+    let t = fs::canonicalize(t.path()).unwrap();
+    let outside = t.join("outside");
+    let root = t.join("root");
     fs::create_dir_all(outside.join("deep")).unwrap();
     write_file(&outside.join("deep/huge"), 4 << 20);
     fs::create_dir(&root).unwrap();
@@ -440,7 +447,8 @@ fn unreadable_directories_are_recorded() {
         return;
     }
     let t = tempfile::tempdir().unwrap();
-    let r = t.path();
+    let r = fs::canonicalize(t.path()).unwrap();
+    let r = r.as_path();
     let locked = r.join("locked");
     let noexec = r.join("noexec");
     fs::create_dir_all(locked.join("inner")).unwrap();
@@ -676,7 +684,19 @@ fn unreadable_dirs_become_hints() {
             avail: 2 << 30,
         })
     };
-    let rep = account::build_scan_report(&res, &mounts, &env(false), &stats);
+    // In the user's own home.
+    let mut caller = env(false);
+    caller.users = vec![dwhy_core::system::User {
+        name: "me".into(),
+        uid: caller.uid,
+        home: r.clone(),
+    }];
+    let rep = account::build_scan_report(&res, &mounts, &caller, &stats);
+    // The command and nothing else, to be run as it is.
+    assert_eq!(
+        rep.fs[0].rerun,
+        Some(format!("sudo /usr/local/bin/dwhy scan {}", r.display()))
+    );
     let h = &rep.fs[0].hints;
     assert_eq!(h.len(), 1, "{h:?}");
     assert_eq!(h[0].kind, HintKind::Unreadable);
@@ -687,7 +707,10 @@ fn unreadable_dirs_become_hints() {
 /// The `major:minor` of the device holding `p`.
 fn dev_of(p: &Path) -> (u32, u32) {
     let dev = fs::metadata(p).unwrap().dev();
-    (rustix::fs::major(dev), rustix::fs::minor(dev))
+    (
+        dwhy_core::fsutil::dev_major(dev),
+        dwhy_core::fsutil::dev_minor(dev),
+    )
 }
 
 fn stats_used(used: u64) -> impl Fn(&Path) -> Option<FsStats> {
@@ -809,7 +832,7 @@ fn crossed_subdirectory_bind_mount_is_not_full_coverage() {
         let mut res = scan_with(std::slice::from_ref(&r), &mounts, false);
         // Pretend `c` is the other device's mount point, entered while
         // crossing filesystems.
-        let other = rustix::fs::makedev(0, 99);
+        let other = dwhy_core::fsutil::makedev(0, 99);
         res.per_dev.insert(
             other,
             Totals {
@@ -839,6 +862,30 @@ fn assert_full_coverage(res: &ScanResult, mounts: &MountTable, scanned: u64) {
     assert!(f.full_coverage);
     assert_eq!(f.scanned, scanned);
     assert_eq!(f.unaccounted, Some(5 * gib));
+}
+
+#[test]
+fn apfs_data_root_adds_files_outside_firmlinks_once() {
+    // The walker already leaves firmlinked directories out of the Data
+    // walk. Model the remaining two disjoint trees with one shared inode.
+    let (_temp, root) = common::base();
+    let system = root.join("system");
+    let data = root.join("data");
+    fs::create_dir(&system).unwrap();
+    fs::create_dir(&data).unwrap();
+    write_file(&system.join("f"), 64 << 10);
+    fs::hard_link(system.join("f"), data.join("link")).unwrap();
+    write_file(&data.join("other"), 32 << 10);
+    let (ma, mi) = dev_of(&root);
+    let mut mounts = MountTable::parse(&format!(
+        "1 0 {ma}:{mi} / / ro - apfs /dev/disk3s1s1 ro\n\
+         2 1 {ma}:{mi} / /System/Volumes/Data rw - apfs /dev/disk3s5 rw\n",
+    ));
+    mounts.firmlinks.push("/Users".into());
+    let mut res = scan_with(&[system, data], &mounts, true);
+    res.roots[0].path = "/".into();
+    res.roots[1].path = "/System/Volumes/Data".into();
+    assert_full_coverage(&res, &mounts, res.totals().allocated);
 }
 
 #[test]
@@ -976,7 +1023,7 @@ fn entered_whole_mount_is_not_full_coverage_when_reached_another_way_too() {
             top.display()
         ));
         let mut res = scan_with(std::slice::from_ref(&r), &mounts, false);
-        let other = rustix::fs::makedev(0, 28);
+        let other = dwhy_core::fsutil::makedev(0, 28);
         res.per_dev.insert(
             other,
             Totals {
@@ -1024,9 +1071,9 @@ fn btrfs_subvolume_devices_are_one_filesystem() {
     ));
     let mut res = scan_with(std::slice::from_ref(&r), &mounts, true);
     let (top, nested, elsewhere) = (
-        rustix::fs::makedev(0, 28),
-        rustix::fs::makedev(0, 31),
-        rustix::fs::makedev(0, 77),
+        dwhy_core::fsutil::makedev(0, 28),
+        dwhy_core::fsutil::makedev(0, 31),
+        dwhy_core::fsutil::makedev(0, 77),
     );
     let mb = |n: u64| Totals {
         allocated: n << 20,

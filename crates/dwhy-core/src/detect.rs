@@ -111,6 +111,7 @@ impl DetectContext {
 
     /// The real system: euid, `$HOME`, the clock, tools on PATH, the Docker socket.
     pub fn from_system() -> DetectContext {
+        crate::fsutil::never_materialize();
         let euid = crate::system::euid();
         let docker_socket = crate::doctor::docker_socket();
         let docker = if docker_socket.accessible {
@@ -192,21 +193,24 @@ pub fn availability(info: &DetectorInfo, ctx: &DetectContext) -> (DetectorAvaila
         Needs::Requires(t) if ctx.on_path(t) => (Available, format!("uses `{t}`")),
         Needs::Requires(t) => (Unavailable, ctx.missing(t)),
         Needs::Docker if !ctx.on_path("docker") => (Unavailable, ctx.missing("docker")),
-        Needs::Docker | Needs::DockerSocket if !sock.exists => {
-            (Unavailable, format!("no Docker socket at {}", sock.path))
-        }
+        Needs::Docker | Needs::DockerSocket if !sock.exists => (Unavailable, sock.missing_reason()),
         Needs::Docker | Needs::DockerSocket if !sock.accessible => (
             Unavailable,
-            format!(
-                "cannot use {} (not root and not in the docker group)",
-                sock.path
-            ),
+            format!("cannot access Docker socket {}", sock.path),
         ),
         Needs::Docker => (Available, "uses the docker CLI and socket".into()),
+        #[cfg(target_os = "macos")]
+        Needs::DockerSocket => (
+            Available,
+            "requires local log files. Even a root scan cannot see logs inside Docker's Linux VM"
+                .into(),
+        ),
+        #[cfg(target_os = "linux")]
         Needs::DockerSocket if !ctx.root => (
             Available,
             "uses the Docker socket; a rootful daemon's logs need a root scan".into(),
         ),
+        #[cfg(target_os = "linux")]
         Needs::DockerSocket => (Available, "uses the Docker socket".into()),
         Needs::RootAnd(t) if !ctx.on_path(t) => (Unavailable, ctx.missing(t)),
         Needs::RootAnd(_) if !ctx.root => (Unavailable, "system detector; run as root".into()),

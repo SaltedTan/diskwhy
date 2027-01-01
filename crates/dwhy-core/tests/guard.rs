@@ -236,6 +236,9 @@ fn repository_inside_a_scratch_dir_is_found() {
 fn process_paths_preserve_non_utf8_descendants() {
     use std::os::unix::{ffi::OsStrExt, fs::symlink};
     let (_t, b) = base();
+    if !common::supports_non_utf8(&b) {
+        return;
+    }
     let target = b.join("target");
     let raw = target.join(std::ffi::OsStr::from_bytes(b"bad\xff"));
     fs::create_dir_all(&raw).unwrap();
@@ -263,6 +266,9 @@ fn process_paths_preserve_non_utf8_descendants() {
 fn non_utf8_external_worktree_blocks_removing_its_main_repo() {
     use std::os::unix::ffi::OsStrExt;
     let (_t, b) = base();
+    if !common::supports_non_utf8(&b) {
+        return;
+    }
     let repo = pushed_repo(&b, "app");
     let wt = b.join(std::ffi::OsStr::from_bytes(b"external\xff"));
     let status = Command::new("git")

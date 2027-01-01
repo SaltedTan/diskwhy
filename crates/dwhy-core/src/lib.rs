@@ -21,9 +21,12 @@ pub mod detectors;
 pub mod docker;
 pub mod doctor;
 pub mod explain;
+pub mod fsutil;
 mod gitcmd;
 pub mod growth;
 pub mod guard;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos;
 pub mod mounts;
 pub mod ops;
 pub mod plan;
