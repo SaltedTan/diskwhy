@@ -44,7 +44,7 @@ This example is for x86_64 Linux. Set `VERSION` to the release tag, and on aarch
 ```sh
 (
   set -e
-  VERSION=v0.2.0
+  VERSION=v0.3.0
   root="dwhy-$VERSION-x86_64-unknown-linux-musl"
   archive="$root.tar.gz"
   release="https://github.com/SaltedTan/diskwhy/releases/download/$VERSION"

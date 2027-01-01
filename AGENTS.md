@@ -7,7 +7,7 @@ Working rules for coding agents in this repo. Humans: start at [README.md](READM
 `diskwhy` (binary `dwhy`) answers "why is my disk filling up, and what is safe to remove?" on Linux dev boxes. [docs/DESIGN.md](docs/DESIGN.md) is the spec: decisions, concepts, CLI, JSON contract, safety rules, milestones. Read it before starting a milestone or changing behaviour. Don't change a recorded decision on your own; raise it with the user or in an issue. [docs/COMMERCIAL.md](docs/COMMERCIAL.md) records the licence rationale and commercial notes.
 
 - **Licence:** dual-licensed under `MIT OR Apache-2.0` (`LICENSE-MIT`, `LICENSE-APACHE`).
-- **Progress:** MVP milestones M0–M5 (`v0.1.0`) and agent ergonomics / MCP (`v0.2.0`) are complete. Work is tracked as GitHub issues.
+- **Progress:** MVP milestones M0–M5 (`v0.1.0`), agent ergonomics / MCP (`v0.2.0`), and system detectors and Docker log advice (`v0.3.0`) are complete. Work is tracked as GitHub issues.
 
 ## Layout
 
