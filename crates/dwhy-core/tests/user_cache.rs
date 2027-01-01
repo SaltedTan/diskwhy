@@ -21,7 +21,7 @@ fn ctx(home: &Path, tools: &[&str]) -> DetectContext {
         root: false,
         home: Some(home.to_path_buf()),
         now: now(),
-        tools: ["uv", "pip", "npm", "pnpm", "yarn", "go"]
+        tools: ALL_TOOLS
             .iter()
             .map(|n| ToolStatus {
                 name: (*n).into(),
@@ -61,6 +61,19 @@ fn argv(f: &Finding) -> Vec<&str> {
         .iter()
         .map(String::as_str)
         .collect()
+}
+
+const ALL_TOOLS: &[&str] = &["uv", "pip", "npm", "pnpm", "yarn", "go", "brew"];
+
+/// `f` is for a location `var` set: diskwhy never removes it.
+fn assert_custom(f: &Finding, var: &str) {
+    assert_eq!(f.tier, Tier::Review, "{var}: {f:?}");
+    assert_eq!(f.action.kind, ActionKind::Advice, "{var}: {f:?}");
+    assert_eq!(f.action.argv, None, "{var}");
+    assert!(f.action.text.contains("unrelated files"), "{var}: {f:?}");
+    assert!(f.reason.contains(var), "{var}: {}", f.reason);
+    assert!(f.reason.contains("may hold more"), "{var}: {}", f.reason);
+    assert!(f.recovery.cost.contains("unrelated files"), "{var}: {f:?}");
 }
 
 /// A home with a typical set of caches, all last written 3 days ago.
@@ -241,6 +254,267 @@ fn environment_overrides_move_the_caches() {
             "xdg/uv"
         ]
     );
+    for tools in [&[], ALL_TOOLS] {
+        let found = detect(h, &env, tools);
+        assert_eq!(found.len(), 5);
+        for (rel, var) in [
+            ("custom-gocache", "GOCACHE"),
+            ("gopath1/pkg/mod", "GOPATH"),
+            ("hf/hub", "HF_HOME"),
+            ("npmcache/_cacache", "npm_config_cache"),
+            ("xdg/uv", "XDG_CACHE_HOME"),
+        ] {
+            assert_custom(&found[&h.join(rel)], var);
+        }
+    }
+}
+
+#[test]
+fn every_overridden_cache_is_advice_only() {
+    // The variable, and the caches below the directory it names.
+    let cases: &[(&str, &[&str])] = &[
+        (
+            "XDG_CACHE_HOME",
+            &[
+                "pip",
+                "uv",
+                "yarn",
+                "go-build",
+                "ms-playwright",
+                "huggingface/hub",
+                "huggingface/xet",
+            ],
+        ),
+        ("XDG_DATA_HOME", &["pnpm/store"]),
+        ("PIP_CACHE_DIR", &[""]),
+        ("UV_CACHE_DIR", &[""]),
+        ("YARN_CACHE_FOLDER", &[""]),
+        ("GOCACHE", &[""]),
+        ("GOMODCACHE", &[""]),
+        ("GOPATH", &["pkg/mod"]),
+        ("CARGO_HOME", &["registry", "git"]),
+        ("PLAYWRIGHT_BROWSERS_PATH", &[""]),
+        ("npm_config_cache", &["_cacache", "_npx"]),
+        ("NPM_CONFIG_CACHE", &["_cacache", "_npx"]),
+        ("HF_HOME", &["hub", "xet"]),
+        ("HF_HUB_CACHE", &[""]),
+        ("HUGGINGFACE_HUB_CACHE", &[""]),
+        ("HF_XET_CACHE", &[""]),
+        ("BUN_INSTALL_CACHE_DIR", &[""]),
+        ("GRADLE_USER_HOME", &["caches"]),
+        #[cfg(target_os = "macos")]
+        ("HOMEBREW_CACHE", &[""]),
+    ];
+    for (var, rels) in cases {
+        let (_t, h) = common::base();
+        let documents = h.join("Documents");
+        write(&documents.join("thesis.pages"), 2 * MB);
+        // `join("")` would add a trailing slash.
+        let dirs: Vec<PathBuf> = rels
+            .iter()
+            .map(|r| documents.join(r).components().collect())
+            .collect();
+        for dir in &dirs {
+            write(&dir.join("blob"), 2 * MB);
+        }
+        age_tree(&h, 300);
+        let env = [(*var, documents.display().to_string())];
+        for tools in [&[], ALL_TOOLS] {
+            let found = detect(&h, &env, tools);
+            assert_eq!(found.len(), dirs.len(), "{var}: {:?}", found.keys());
+            for dir in &dirs {
+                assert_custom(&found[dir], var);
+            }
+        }
+        // A recent write blocks it, and still leaves only advice.
+        write(&dirs[0].join("new"), 10);
+        let f = &detect(&h, &env, ALL_TOOLS)[&dirs[0]];
+        assert_eq!(f.tier, Tier::Blocked, "{var}");
+        assert_eq!(f.action.kind, ActionKind::Advice, "{var}");
+    }
+}
+
+#[test]
+fn custom_cache_advice_names_the_tool_command_when_installed() {
+    let (_t, h) = common::base();
+    let custom = h.join("custom-uv");
+    write(&custom.join("blob"), 2 * MB);
+    age_tree(&h, 3);
+    let env = [("UV_CACHE_DIR", custom.display().to_string())];
+    let command = format!("`uv cache clean --cache-dir {}`", custom.display());
+    let text = |tools| detect(&h, &env, tools)[&custom].action.text.clone();
+    assert!(text(&["uv"]).contains(&command), "{}", text(&["uv"]));
+    assert!(!text(&[]).contains("cache clean"), "{}", text(&[]));
+
+    write(&custom.join("new"), 10);
+    assert!(!text(&["uv"]).contains("cache clean"));
+}
+
+#[test]
+fn overrides_naming_a_default_location_keep_its_tier_and_action() {
+    let (_d, h) = home_with_caches();
+    write(&h.join(".local/share/pnpm/store/v3/a"), 2 * MB);
+    write(&h.join(".cargo/git/db/x"), 2 * MB);
+    write(&h.join(".bun/install/cache/x"), 2 * MB);
+    write(&h.join(".gradle/caches/x"), 2 * MB);
+    age_tree(&h, 3);
+    let p = |rel: &str| format!("{}/{rel}", h.display());
+    let env = [
+        ("XDG_CACHE_HOME", p(".cache/")),
+        ("XDG_DATA_HOME", p(".local/./share")),
+        ("PIP_CACHE_DIR", p(".cache/./pip")),
+        ("UV_CACHE_DIR", p("other/../.cache/uv/")),
+        ("GOCACHE", p(".cache//go-build")),
+        ("GOPATH", p("x/../go")),
+        ("CARGO_HOME", p(".cargo/.")),
+        ("PLAYWRIGHT_BROWSERS_PATH", p(".cache/x/../ms-playwright")),
+        ("npm_config_cache", p("./.npm")),
+        ("HF_HOME", p(".cache/./huggingface")),
+        ("HF_HUB_CACHE", p(".cache/huggingface/./hub")),
+        ("BUN_INSTALL_CACHE_DIR", p(".bun/./install/cache")),
+        ("GRADLE_USER_HOME", p(".gradle/../.gradle")),
+    ];
+    for tools in [&[], ALL_TOOLS] {
+        let with_env = detect(&h, &env, tools);
+        let without = detect(&h, &[], tools);
+        assert_eq!(with_env.len(), 13, "{:?}", with_env.keys());
+        assert_eq!(without.len(), 13, "{:?}", without.keys());
+        for (path, f) in &with_env {
+            let d = &without[path];
+            assert_eq!(f.id, d.id, "{path:?}");
+            assert_eq!(f.path, d.path, "{path:?}");
+            assert_eq!(f.tier, d.tier, "{path:?}");
+            assert_eq!(f.reason, d.reason, "{path:?}");
+            assert_eq!(f.action.kind, d.action.kind, "{path:?}");
+            assert_eq!(f.action.argv, d.action.argv, "{path:?}");
+            assert_ne!(f.action.kind, ActionKind::Advice, "{path:?}");
+        }
+    }
+    let pip = &detect(&h, &env, &["pip"])[&h.join(".cache/pip")];
+    assert_eq!(pip.tier, Tier::Regenerable);
+    assert_eq!(pip.action.kind, ActionKind::Command);
+}
+
+#[test]
+fn a_default_cache_overlapping_an_override_is_never_removed() {
+    // The override, relative to the home, against the default ~/.cache/uv.
+    for rel in [".cache", ".cache/uv", ".cache/uv/archive-v0"] {
+        let (_d, h) = home_with_caches();
+        let custom = h.join(rel);
+        for var in ["PIP_CACHE_DIR", "GOMODCACHE", "HF_XET_CACHE"] {
+            // ~/.cache holds the HF home, so HF_XET_CACHE ignores it.
+            if (var, rel) == ("HF_XET_CACHE", ".cache") {
+                continue;
+            }
+            let env = [(var, custom.display().to_string())];
+            let found = detect(&h, &env, ALL_TOOLS);
+            assert_custom(&found[&custom], var);
+            for (path, f) in &found {
+                assert!(
+                    f.action.kind == ActionKind::Advice
+                        || !(path.starts_with(&custom) || custom.starts_with(path)),
+                    "{var}={rel}: {f:?}"
+                );
+            }
+            // Caches elsewhere are still offered.
+            assert_eq!(
+                found[&h.join(".cargo/registry")].action.kind,
+                ActionKind::RemovePath
+            );
+        }
+    }
+
+    // A base directory inside a default cache: nothing is there yet, or what
+    // is there is too small to report, and the default is still left alone.
+    let (_d, h) = home_with_caches();
+    let env = [(
+        "XDG_CACHE_HOME",
+        h.join(".cargo/registry/cache").display().to_string(),
+    )];
+    let found = detect(&h, &env, ALL_TOOLS);
+    assert!(!found.contains_key(&h.join(".cargo/registry")));
+
+    // Two variables naming the same directory of the user's.
+    let documents = h.join("Documents");
+    write(&documents.join("thesis.pages"), 2 * MB);
+    age_tree(&h, 3);
+    let docs = documents.display().to_string();
+    let env = [
+        ("PIP_CACHE_DIR", docs.clone()),
+        ("UV_CACHE_DIR", docs.clone()),
+        ("GOCACHE", docs),
+    ];
+    let found = detect(&h, &env, ALL_TOOLS);
+    assert_eq!(found[&documents].action.kind, ActionKind::Advice);
+}
+
+#[test]
+fn custom_advice_does_not_suggest_clearing_protected_files() {
+    let (_t, h) = common::base();
+    let custom = h.join("custom");
+    write(&custom.join("token"), 40);
+    write(&custom.join("init.d/setup.gradle"), 2 * MB);
+    age_tree(&h, 3);
+    for (var, path) in [
+        ("HF_HOME", custom.clone()),
+        ("GRADLE_USER_HOME", custom.clone()),
+        ("GOCACHE", custom.join("init.d")),
+    ] {
+        let env = [
+            ("UV_CACHE_DIR", format!("{}//nested/../", custom.display())),
+            (var, path.display().to_string()),
+        ];
+        let found = detect(&h, &env, ALL_TOOLS);
+        let uv = &found[&custom];
+        assert_custom(uv, "UV_CACHE_DIR");
+        assert!(!uv.action.text.contains("uv cache clean"), "{var}: {uv:?}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_cache_aliases_cannot_bypass_overlap_protection() {
+    let (_d, h) = home_with_caches();
+    let uv = h.join(".cache/uv");
+    let native = h.join("Library/Caches/pip");
+    write(&native.join("blob"), 2 * MB);
+    age_tree(&h, 3);
+    // Compare conservatively even on case-sensitive test volumes. An alias
+    // need not have its own entry in the walk to protect a default.
+    for tools in [&[], ALL_TOOLS] {
+        let env = [
+            (
+                "GOCACHE",
+                format!("/System/Volumes/Data{}/archive-v0/", uv.display()),
+            ),
+            (
+                "HF_HOME",
+                h.join("library/CACHES/Pip").display().to_string(),
+            ),
+            ("HF_HUB_CACHE", h.join("hub").display().to_string()),
+            ("HF_XET_CACHE", h.join("xet").display().to_string()),
+        ];
+        let found = detect(&h, &env, tools);
+        assert!(!found.contains_key(&uv));
+        assert!(!found.contains_key(&native));
+        assert!(found.contains_key(&h.join(".cache/pip")));
+    }
+}
+
+#[test]
+fn the_hugging_face_token_is_protected_inside_another_cache() {
+    let (_d, h) = home_with_caches();
+    let uv = h.join(".cache/uv");
+    write(&uv.join("token"), 40);
+    age_tree(&h, 3);
+    // Both caches are elsewhere, so only the token is in uv's cache.
+    let env = [
+        ("HF_HOME", uv.display().to_string()),
+        ("HF_HUB_CACHE", h.join("hub").display().to_string()),
+        ("HF_XET_CACHE", h.join("xet").display().to_string()),
+    ];
+    assert!(!detect(&h, &env, ALL_TOOLS).contains_key(&uv));
+    assert!(detect(&h, &env[1..], ALL_TOOLS).contains_key(&uv));
 }
 
 #[test]
@@ -484,8 +758,10 @@ fn overlapping_cache_locations_cannot_bypass_advice_or_remove_gradle_config() {
         ("UV_CACHE_DIR", gradle.join("init.d").display().to_string()),
     ];
     let found = detect(&h, &env, &[]);
-    assert_eq!(found.len(), 1, "{found:?}");
-    assert_eq!(found[&bun.join("caches")].action.kind, ActionKind::Advice);
+    assert_eq!(found.len(), 3, "{found:?}");
+    assert_custom(&found[&bun.join("caches")], "GRADLE_USER_HOME");
+    assert_custom(&found[&gradle], "PIP_CACHE_DIR");
+    assert_custom(&found[&gradle.join("init.d")], "UV_CACHE_DIR");
 
     let env = [
         (
@@ -500,11 +776,9 @@ fn overlapping_cache_locations_cannot_bypass_advice_or_remove_gradle_config() {
     write(&gradle.join("caches/nested/files"), 2 * MB);
     age_tree(&h, 3);
     let found = detect(&h, &env, &["pip"]);
-    assert_eq!(found.len(), 1, "{found:?}");
-    assert_eq!(
-        found[&gradle.join("caches")].action.kind,
-        ActionKind::Advice
-    );
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert_custom(&found[&gradle.join("caches")], "BUN_INSTALL_CACHE_DIR");
+    assert_custom(&found[&gradle.join("caches/nested")], "PIP_CACHE_DIR");
 }
 
 #[test]
@@ -707,6 +981,29 @@ fn macos_native_and_xdg_cache_locations_both_work() {
     let found = detect(h2, &env, &[]);
     let paths: Vec<&PathBuf> = found.keys().collect();
     assert_eq!(paths, [&h2.join("custom-pip")]);
+    assert_custom(&found[&h2.join("custom-pip")], "PIP_CACHE_DIR");
+
+    // Naming the native location is not an override.
+    let native = h2.join("Library/Caches/pip");
+    for var in ["PIP_CACHE_DIR", "XDG_CACHE_HOME"] {
+        let value = match var {
+            "PIP_CACHE_DIR" => format!("{}/../pip", native.display()),
+            _ => h2.join("Library/Caches").display().to_string(),
+        };
+        let found = detect(h2, &[(var, value)], &["pip"]);
+        assert_eq!(found.len(), 1, "{var}");
+        assert_eq!(found[&native].tier, Tier::Regenerable, "{var}");
+        assert_eq!(found[&native].action.kind, ActionKind::Command, "{var}");
+    }
+
+    // The XDG variables leave the native location in use.
+    write(&h2.join("xdg/pip/blob"), 2 * MB);
+    age_tree(h2, 3);
+    let env = [("XDG_CACHE_HOME", h2.join("xdg").display().to_string())];
+    let found = detect(h2, &env, &[]);
+    assert_eq!(found.len(), 2);
+    assert_custom(&found[&h2.join("xdg/pip")], "XDG_CACHE_HOME");
+    assert_eq!(found[&native].action.kind, ActionKind::RemovePath);
 
     // HOMEBREW_CACHE overrides the Homebrew cache location, and only its
     // default location is ever removed.
