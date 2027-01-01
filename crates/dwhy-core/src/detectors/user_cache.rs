@@ -7,7 +7,9 @@
 //! installed, the action is its own clean command, pinned to the measured
 //! directory (`--cache-dir`, `GOCACHE=…`) so it acts on exactly what was
 //! reported, wherever it is run from. Otherwise the action is a path removal
-//! limited to the cache directory.
+//! limited to the cache directory. A directory that may hold more than a
+//! cache (a `HOMEBREW_CACHE` of the user's own, Xcode's DerivedData) only
+//! gets advice.
 //!
 //! Age gate: a cache written in the last [`RECENT_HOURS`] hours is still
 //! reported, but in the `blocked` tier with a `recent-write` guard, because
@@ -35,6 +37,12 @@ enum Locate {
     XdgData(&'static str),
     /// `~/<rel>`.
     Home(&'static str),
+    /// `~/<rel>`, unless `$VAR` names another directory.
+    #[cfg(target_os = "macos")]
+    HomeUnless(&'static str, &'static str),
+    /// `$VAR`, when it names another directory than `~/<rel>`.
+    #[cfg(target_os = "macos")]
+    EnvUnlessHome(&'static str, &'static str),
     /// npm's cache (`$npm_config_cache`, else `~/.npm`) joined with `<rel>`.
     Npm(&'static str),
     /// `$GOMODCACHE`, else the first `$GOPATH` entry (default `~/go`) + `pkg/mod`.
@@ -58,6 +66,9 @@ enum Clean {
     Env(&'static str, &'static str, &'static [&'static str]),
     /// npm takes the cache root, the parent of the reported `_cacache`.
     NpmParent,
+    /// Nothing diskwhy should remove by itself: what to do instead.
+    #[cfg(target_os = "macos")]
+    Advice(&'static str),
 }
 
 struct Cache {
@@ -184,6 +195,56 @@ const CACHES: &[Cache] = &[
     },
 ];
 
+/// Homebrew's own choice of cache directory, below the home directory.
+#[cfg(target_os = "macos")]
+const HOMEBREW_CACHE: &str = "Library/Caches/Homebrew";
+
+/// macOS-native caches and tool defaults that do not live under XDG paths.
+#[cfg(target_os = "macos")]
+const MACOS_CACHES: &[Cache] = &[
+    Cache {
+        what: "Homebrew download cache",
+        tier: Tier::Regenerable,
+        locate: Locate::HomeUnless("HOMEBREW_CACHE", HOMEBREW_CACHE),
+        clean: Clean::None,
+        cost: "Homebrew downloads bottles and sources again on the next install",
+        how: None,
+    },
+    // The variable can name any directory, and nothing in one tells a
+    // Homebrew cache from someone's files.
+    Cache {
+        what: "custom HOMEBREW_CACHE directory that may hold more than Homebrew downloads",
+        tier: Tier::Review,
+        locate: Locate::EnvUnlessHome("HOMEBREW_CACHE", HOMEBREW_CACHE),
+        clean: Clean::Advice(
+            "run `brew cleanup --prune=all --dry-run` to preview what Homebrew would remove, including old package versions outside this directory",
+        ),
+        cost: "Homebrew can download packages again. It cannot restore unrelated files",
+        how: None,
+    },
+    Cache {
+        what: "Xcode DerivedData with build products, indexes and possible local changes in Swift package checkouts",
+        tier: Tier::Review,
+        locate: Locate::Home("Library/Developer/Xcode/DerivedData"),
+        clean: Clean::Advice(
+            "quit Xcode. Check SourcePackages/checkouts for local edits and Logs for test results before removing a project's DerivedData folder",
+        ),
+        cost: "Xcode rebuilds and reindexes the project. Local edits, test results and logs without a backup are gone for good",
+        how: None,
+    },
+    Cache {
+        what: "CoreSimulator caches",
+        tier: Tier::Regenerable,
+        locate: Locate::Home("Library/Developer/CoreSimulator/Caches"),
+        clean: Clean::None,
+        cost: "Xcode recreates simulator caches as needed",
+        how: None,
+    },
+];
+
+#[cfg(not(target_os = "macos"))]
+const MACOS_CACHES: &[Cache] = &[];
+
 /// `user-cache`. Holds the environment it resolves cache locations from.
 pub struct UserCache {
     env: HashMap<String, String>,
@@ -229,8 +290,32 @@ impl UserCache {
             .unwrap_or_else(|| home.join(".cache"))
     }
 
-    fn locate(&self, how: &Locate, home: &Path) -> PathBuf {
-        match how {
+    /// macOS native location for a cache whose XDG default is also checked,
+    /// when no explicit environment override is set.
+    #[cfg(target_os = "macos")]
+    fn mac_alt(&self, how: &Locate, home: &Path) -> Option<PathBuf> {
+        let rel = match how {
+            Locate::XdgCache(vars, rel) => {
+                if vars.iter().any(|v| self.var(v).is_some()) {
+                    return None;
+                }
+                match *rel {
+                    "pip" => "Library/Caches/pip",
+                    "yarn" => "Library/Caches/Yarn",
+                    "go-build" => "Library/Caches/go-build",
+                    "ms-playwright" => "Library/Caches/ms-playwright",
+                    _ => return None,
+                }
+            }
+            Locate::XdgData("pnpm/store") => "Library/pnpm/store",
+            _ => return None,
+        };
+        Some(home.join(rel))
+    }
+
+    /// `None` when the tool does not use that location.
+    fn locate(&self, how: &Locate, home: &Path) -> Option<PathBuf> {
+        Some(match how {
             Locate::XdgCache(vars, rel) => self
                 .first_var(vars)
                 .unwrap_or_else(|| self.xdg_cache(home).join(rel)),
@@ -239,6 +324,15 @@ impl UserCache {
                 .unwrap_or_else(|| home.join(".local/share"))
                 .join(rel),
             Locate::Home(rel) => home.join(rel),
+            #[cfg(target_os = "macos")]
+            Locate::HomeUnless(var, rel) => {
+                let dir = home.join(rel);
+                return self.var(var).is_none_or(|p| p == dir).then_some(dir);
+            }
+            #[cfg(target_os = "macos")]
+            Locate::EnvUnlessHome(var, rel) => {
+                return self.var(var).filter(|p| *p != home.join(rel));
+            }
             Locate::Npm(rel) => self
                 .first_var(&["npm_config_cache", "NPM_CONFIG_CACHE"])
                 .unwrap_or_else(|| home.join(".npm"))
@@ -267,7 +361,7 @@ impl UserCache {
                     .filter(|p| !hf_home.starts_with(p))
                     .unwrap_or_else(|| hf_home.join(rel))
             }
-        }
+        })
     }
 }
 
@@ -281,6 +375,14 @@ fn action(cache: &Cache, dir: &Path, ctx: &DetectContext) -> Action {
     let dir_s = dir.to_string_lossy().into_owned();
     let argv: Option<Vec<String>> = match &cache.clean {
         Clean::None => None,
+        #[cfg(target_os = "macos")]
+        Clean::Advice(text) => {
+            return Action {
+                kind: ActionKind::Advice,
+                text: (*text).into(),
+                argv: None,
+            };
+        }
         Clean::Args(tool, args) => ctx.tool_command(tool).map(|t| {
             std::iter::once(t)
                 .chain(args.iter().map(|a| {
@@ -315,6 +417,8 @@ fn action(cache: &Cache, dir: &Path, ctx: &DetectContext) -> Action {
         None => {
             let why = match &cache.clean {
                 Clean::None => String::new(),
+                #[cfg(target_os = "macos")]
+                Clean::Advice(_) => String::new(),
                 Clean::Args(t, _) | Clean::Env(_, t, _) => format!(" ({t} not found)"),
                 Clean::NpmParent => " (npm not found)".into(),
             };
@@ -342,69 +446,77 @@ impl Detector for UserCache {
         };
         let mut out = Vec::new();
         let mut seen: Vec<PathBuf> = Vec::new();
-        for cache in CACHES {
-            let dir = self.locate(&cache.locate, home);
-            if !plausible(&dir, home) || seen.contains(&dir) {
-                continue;
-            }
-            let Some(id) = tree.find(&dir) else {
-                continue;
-            };
-            let n = tree.node(id);
-            let bytes = n.freeable();
-            if !n.is_dir || bytes < MIN_BYTES {
-                continue;
-            }
-            seen.push(dir.clone());
-            let path = dir.to_string_lossy().into_owned();
-            let recent = ctx.now - n.newest_mtime < RECENT_HOURS * 3600;
-            let mut guards = Vec::new();
-            let mut reason = format!("{} ({}", cache.what, human(bytes));
-            if n.shared > 0 {
+        // Keep advice-only locations protected even if another tool points
+        // its cache at the same directory.
+        for cache in MACOS_CACHES.iter().chain(CACHES) {
+            let primary = self.locate(&cache.locate, home);
+            #[cfg(target_os = "macos")]
+            let alt = self.mac_alt(&cache.locate, home);
+            #[cfg(not(target_os = "macos"))]
+            let alt: Option<PathBuf> = None;
+            for dir in primary.into_iter().chain(alt) {
+                if !plausible(&dir, home) || seen.contains(&dir) {
+                    continue;
+                }
+                let Some(id) = tree.find(&dir) else {
+                    continue;
+                };
+                let n = tree.node(id);
+                let bytes = n.freeable();
+                if !n.is_dir || bytes < MIN_BYTES {
+                    continue;
+                }
+                seen.push(dir.clone());
+                let path = dir.to_string_lossy().into_owned();
+                let recent = ctx.now - n.newest_mtime < RECENT_HOURS * 3600;
+                let mut guards = Vec::new();
+                let mut reason = format!("{} ({}", cache.what, human(bytes));
+                if n.shared > 0 {
+                    reason.push_str(&format!(
+                        "; {} more is hardlinked elsewhere, e.g. into virtualenvs, and is not freed",
+                        human(n.shared)
+                    ));
+                }
                 reason.push_str(&format!(
-                    "; {} more is hardlinked elsewhere, e.g. into virtualenvs, and is not freed",
-                    human(n.shared)
+                    "); last written {} ago",
+                    age(ctx.now, n.newest_mtime)
                 ));
+                if recent {
+                    reason.push_str(&format!(
+                        "; written in the last {RECENT_HOURS} hours, so not offered yet"
+                    ));
+                    guards.push(GuardResult {
+                        name: "recent-write".into(),
+                        status: GuardStatus::Block,
+                        detail: format!(
+                            "last written {} ago (gate: {RECENT_HOURS} hours); a running tool may be using it",
+                            age(ctx.now, n.newest_mtime)
+                        ),
+                    });
+                }
+                let finding = Finding {
+                    snap_type: None,
+                    file_identity: None,
+                    id: finding_id(self.name(), &path),
+                    detector: self.name().into(),
+                    probe: None,
+                    evidence: None,
+                    bytes,
+                    nested_bytes: None,
+                    last_modified: Some(rfc3339(n.newest_mtime)),
+                    growth: None,
+                    tier: if recent { Tier::Blocked } else { cache.tier },
+                    reason,
+                    guards,
+                    action: action(cache, &dir, ctx),
+                    recovery: Recovery {
+                        cost: cache.cost.into(),
+                        how: cache.how.map(String::from),
+                    },
+                    path,
+                };
+                out.push(Candidate::new(dir, finding));
             }
-            reason.push_str(&format!(
-                "); last written {} ago",
-                age(ctx.now, n.newest_mtime)
-            ));
-            if recent {
-                reason.push_str(&format!(
-                    "; written in the last {RECENT_HOURS} hours, so not offered yet"
-                ));
-                guards.push(GuardResult {
-                    name: "recent-write".into(),
-                    status: GuardStatus::Block,
-                    detail: format!(
-                        "last written {} ago (gate: {RECENT_HOURS} hours); a running tool may be using it",
-                        age(ctx.now, n.newest_mtime)
-                    ),
-                });
-            }
-            let finding = Finding {
-                snap_type: None,
-                file_identity: None,
-                id: finding_id(self.name(), &path),
-                detector: self.name().into(),
-                probe: None,
-                evidence: None,
-                bytes,
-                nested_bytes: None,
-                last_modified: Some(rfc3339(n.newest_mtime)),
-                growth: None,
-                tier: if recent { Tier::Blocked } else { cache.tier },
-                reason,
-                guards,
-                action: action(cache, &dir, ctx),
-                recovery: Recovery {
-                    cost: cache.cost.into(),
-                    how: cache.how.map(String::from),
-                },
-                path,
-            };
-            out.push(Candidate::new(dir, finding));
         }
         Ok(out)
     }

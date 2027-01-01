@@ -683,12 +683,7 @@ mod tests {
         assert!(screen.contains("Building the plan"), "{screen}");
         // Dead: gone, or a zombie the worker has yet to reap.
         let pid = pid.unwrap();
-        let dead = || {
-            std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |s| {
-                s.rsplit_once(')')
-                    .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'))
-            })
-        };
+        let dead = || system::process_gone(pid);
         let deadline = Instant::now() + Duration::from_secs(2);
         while !dead() {
             assert!(Instant::now() < deadline, "git {pid} outlived the quit");

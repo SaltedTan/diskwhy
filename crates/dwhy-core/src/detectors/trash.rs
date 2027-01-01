@@ -6,6 +6,12 @@
 //! - at the root of each mount, `.Trash-<uid>`, and `.Trash/<uid>` when
 //!   `.Trash` is a real directory with the sticky bit set (the spec says to
 //!   ignore it otherwise)
+//! - on macOS, also `~/.Trash` and `<mount>/.Trashes/<uid>` on non-virtual
+//!   mounts other than `/` and `/System/Volumes/Data`. macOS does not record
+//!   there when something was trashed (a folder named `info` is just a
+//!   trashed folder), so the newest modification in it, the Trash folder's
+//!   own included, stands in for that. They carry Finder's `deny delete`
+//!   ACL, so the finding is advice to empty the Trash in Finder.
 //!
 //! Each trash directory is one finding. The action removes the whole
 //! directory, so `files/` and `info/` go together; the spec has file
@@ -19,7 +25,7 @@
 //! `review`, since someone may still want something back. Only the
 //! scanning user's own trash directories are looked at.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -79,16 +85,21 @@ impl Trash {
         self
     }
 
-    /// Every trash directory of user `uid`, whether or not it exists.
-    /// Mount roots are only looked at where the scan went.
-    fn candidates(&self, tree: &ScanTree, ctx: &DetectContext) -> BTreeSet<PathBuf> {
-        let mut out = BTreeSet::new();
+    /// Every trash directory of user `uid`, whether or not it exists, with
+    /// whether it is a macOS native Trash folder. Mount roots are only
+    /// looked at where the scan went.
+    fn candidates(&self, tree: &ScanTree, ctx: &DetectContext) -> BTreeMap<PathBuf, bool> {
+        let mut out = BTreeMap::new();
         if let Some(d) = self
             .xdg_data_home
             .clone()
             .or_else(|| ctx.home.as_ref().map(|h| h.join(".local/share")))
         {
-            out.insert(d.join("Trash"));
+            out.insert(d.join("Trash"), false);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(home) = &ctx.home {
+            out.insert(home.join(".Trash"), true);
         }
         let roots = match &self.mount_roots {
             Some(r) => r.clone(),
@@ -103,13 +114,18 @@ impl Trash {
                 .unwrap_or_default(),
         };
         for root in roots {
-            out.insert(root.join(format!(".Trash-{}", ctx.uid)));
+            out.insert(root.join(format!(".Trash-{}", ctx.uid)), false);
             let shared = root.join(".Trash");
             if is_dir(tree, &shared)
                 && std::fs::symlink_metadata(&shared)
                     .is_ok_and(|m| m.is_dir() && m.permissions().mode() & 0o1000 != 0)
             {
-                out.insert(shared.join(ctx.uid.to_string()));
+                out.insert(shared.join(ctx.uid.to_string()), false);
+            }
+            #[cfg(target_os = "macos")]
+            if root != Path::new("/") && root != Path::new("/System/Volumes/Data") {
+                out.entry(root.join(".Trashes").join(ctx.uid.to_string()))
+                    .or_insert(true);
             }
         }
         out
@@ -127,7 +143,7 @@ impl Detector for Trash {
         ctx: &DetectContext,
     ) -> Result<Vec<Candidate>, String> {
         let mut out = Vec::new();
-        for dir in self.candidates(tree, ctx) {
+        for (dir, native) in self.candidates(tree, ctx) {
             let Some(id) = tree.find(&dir) else {
                 continue;
             };
@@ -140,7 +156,7 @@ impl Detector for Trash {
                 continue;
             }
             let info = dir.join("info");
-            let dates = if is_dir(tree, &info) {
+            let dates = if !native && is_dir(tree, &info) {
                 deletion_dates(&info)
             } else {
                 Vec::new()
@@ -151,36 +167,87 @@ impl Detector for Trash {
             super::note_hardlinks(&mut reason, n.shared);
             reason.push(')');
             let (oldest, newest) = (dates.iter().min(), dates.iter().max());
-            match (oldest, newest) {
-                (Some(&o), Some(&nw)) => reason.push_str(&format!(
-                    ": {} item{}, trashed between {} and {} ago",
-                    dates.len(),
-                    if dates.len() == 1 { "" } else { "s" },
-                    age(ctx.now, o),
-                    age(ctx.now, nw)
-                )),
-                _ => reason.push_str(": no trash records in info/"),
-            }
+            let newest = match (oldest, newest) {
+                (Some(&o), Some(&nw)) => {
+                    reason.push_str(&format!(
+                        ": {} item{}, trashed between {} and {} ago",
+                        dates.len(),
+                        if dates.len() == 1 { "" } else { "s" },
+                        age(ctx.now, o),
+                        age(ctx.now, nw)
+                    ));
+                    Some(nw)
+                }
+                _ if native => {
+                    let elapsed = age(ctx.now, n.newest_mtime);
+                    let approx = if ctx.now - n.newest_mtime < 3600 {
+                        ""
+                    } else {
+                        "about "
+                    };
+                    reason.push_str(&format!(
+                        ", last changed {approx}{elapsed} ago (estimated from modification times). The scan does not record when files went into the Trash"
+                    ));
+                    Some(n.newest_mtime)
+                }
+                _ => {
+                    reason.push_str(": no trash records in info/");
+                    None
+                }
+            };
 
             let mut tier = Tier::Review;
             let mut guards = Vec::new();
-            if let Some(&nw) = newest
+            if let Some(nw) = newest
                 && ctx.now - nw < TRASH_RECENT_DAYS * 86_400
             {
                 tier = Tier::Blocked;
+                let (what, last) = if native {
+                    ("Trash changed", "last modified")
+                } else {
+                    ("something was trashed", "last item trashed")
+                };
                 reason.push_str(&format!(
-                    "; something was trashed in the last {TRASH_RECENT_DAYS} days, so not offered yet"
+                    "; {what} in the last {TRASH_RECENT_DAYS} days, so not offered yet"
                 ));
                 guards.push(GuardResult {
                     name: "recent-delete".into(),
                     status: GuardStatus::Block,
                     detail: format!(
-                        "last item trashed {} ago (gate: {TRASH_RECENT_DAYS} days); it may still be wanted back",
+                        "{last} {} ago (gate: {TRASH_RECENT_DAYS} days); it may still be wanted back",
                         age(ctx.now, nw)
                     ),
                 });
             }
 
+            let (action, recovery) = if native {
+                (
+                    Action {
+                        kind: ActionKind::Advice,
+                        text: format!(
+                            "review {} first. Emptying the Trash in Finder clears your Trash on every mounted volume",
+                            shell_quote(&path_s)
+                        ),
+                        argv: None,
+                    },
+                    Recovery {
+                        cost: "emptied files are gone for good. Restore anything you want to keep before emptying the Trash".into(),
+                        how: None,
+                    },
+                )
+            } else {
+                (
+                    Action {
+                        kind: ActionKind::RemovePath,
+                        text: format!("remove {}", shell_quote(&path_s)),
+                        argv: None,
+                    },
+                    Recovery {
+                        cost: "none: emptied items are gone for good; restore anything you want first (`gio trash --list` shows what is there)".into(),
+                        how: None,
+                    },
+                )
+            };
             let finding = Finding {
                 snap_type: None,
                 file_identity: None,
@@ -190,20 +257,13 @@ impl Detector for Trash {
                 evidence: None,
                 bytes,
                 nested_bytes: None,
-                last_modified: Some(rfc3339(newest.copied().unwrap_or(n.newest_mtime))),
+                last_modified: Some(rfc3339(newest.unwrap_or(n.newest_mtime))),
                 growth: None,
                 tier,
                 reason,
                 guards,
-                action: Action {
-                    kind: ActionKind::RemovePath,
-                    text: format!("remove {}", shell_quote(&path_s)),
-                    argv: None,
-                },
-                recovery: Recovery {
-                    cost: "none: emptied items are gone for good; restore anything you want first (`gio trash --list` shows what is there)".into(),
-                    how: None,
-                },
+                action,
+                recovery,
                 path: path_s,
             };
             out.push(Candidate::new(dir, finding));
@@ -220,7 +280,7 @@ fn is_dir(tree: &ScanTree, path: &Path) -> bool {
 /// Deletion times (seconds since the epoch) of the `.trashinfo` records in
 /// `info`.
 fn deletion_dates(info: &Path) -> Vec<i64> {
-    let Ok(rd) = std::fs::read_dir(info) else {
+    let Ok(rd) = crate::fsutil::read_dir(info) else {
         return Vec::new();
     };
     let format = time::format_description::parse_borrowed::<2>(

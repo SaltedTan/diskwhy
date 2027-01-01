@@ -1,6 +1,6 @@
 [package]
 name = "dwhy-cli"
-description = "Why is my disk filling up, and what is safe to remove? CLI and TUI for Linux."
+description = "Why is my disk filling up, and what is safe to remove? CLI and TUI for Linux and macOS."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

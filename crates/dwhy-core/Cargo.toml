@@ -21,6 +21,10 @@ serde_json.workspace = true
 toml.workspace = true
 time.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+rustix = { workspace = true, features = ["net"] }
+
 [dev-dependencies]
 insta.workspace = true
 tempfile.workspace = true

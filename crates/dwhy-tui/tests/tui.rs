@@ -3,7 +3,6 @@
 
 use std::ffi::OsStr;
 use std::fs;
-use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -28,6 +27,10 @@ use dwhy_tui::job::{
 use dwhy_tui::ui;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+
+#[path = "../../dwhy-core/tests/common/non_utf8.rs"]
+mod non_utf8;
+use non_utf8::supports_non_utf8;
 
 const MIB: usize = 1 << 20;
 /// What the fixture root is replaced with on screen (same length, so
@@ -56,12 +59,31 @@ impl Fixture {
     }
 }
 
+/// A fixed-length temp dir under /tmp whose canonical path is
+/// `ROOT_PLACEHOLDER.len()` bytes.
+fn fixed_length_tmpdir() -> tempfile::TempDir {
+    // macOS resolves `/tmp` to `/private/tmp`, so create the name there
+    // directly with the same canonical length as the placeholder.
+    #[cfg(target_os = "macos")]
+    {
+        tempfile::Builder::new()
+            .prefix("")
+            .rand_bytes(2)
+            .tempdir_in("/private/tmp")
+            .unwrap()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        tempfile::Builder::new()
+            .prefix("dwhy")
+            .rand_bytes(6)
+            .tempdir_in("/tmp")
+            .unwrap()
+    }
+}
+
 fn fixture(locked: bool) -> Fixture {
-    let dir = tempfile::Builder::new()
-        .prefix("dwhy")
-        .rand_bytes(6)
-        .tempdir_in("/tmp")
-        .unwrap();
+    let dir = fixed_length_tmpdir();
     let r = dir.path();
     fs::create_dir_all(r.join("big")).unwrap();
     fs::create_dir_all(r.join("mid/sub")).unwrap();
@@ -467,11 +489,7 @@ fn unreadable_directories_are_listed_and_marked() {
 
 #[test]
 fn combined_diagnostics_leave_the_directory_name_visible_at_80x24() {
-    let t = tempfile::Builder::new()
-        .prefix("dwhy")
-        .rand_bytes(6)
-        .tempdir_in("/tmp")
-        .unwrap();
+    let t = fixed_length_tmpdir();
     let root = fs::canonicalize(t.path()).unwrap();
     let long = "a-rather-long-directory-name";
     fs::create_dir(root.join("vendor")).unwrap();
@@ -1820,19 +1838,11 @@ fn redundant_variation_selectors_are_visible_in_paths() {
 fn lossy_cargo_path_shows_advice_and_withholds_commands() {
     let f = fixture(false);
     let root = f.root();
-    let project = root.join(OsStr::from_bytes(b"app\xff"));
-    match fs::create_dir(&project) {
-        Ok(()) => {}
-        Err(e)
-            if matches!(
-                e.kind(),
-                ErrorKind::InvalidInput | ErrorKind::InvalidData | ErrorKind::Unsupported
-            ) =>
-        {
-            return;
-        }
-        Err(e) => panic!("cannot create non-UTF-8 path: {e}"),
+    if !supports_non_utf8(&root) {
+        return;
     }
+    let project = root.join(OsStr::from_bytes(b"app\xff"));
+    fs::create_dir(&project).unwrap();
     fs::create_dir_all(root.join("app�/target")).unwrap();
     fs::create_dir(project.join("target")).unwrap();
     fs::write(project.join("Cargo.toml"), b"[package]\n").unwrap();
@@ -2510,6 +2520,9 @@ fn p_labels_a_mark_under_an_unreadable_directory_not_checked() {
 fn p_leaves_out_a_mark_that_became_advice_only() {
     let f = crates_fixture();
     let root = f.root();
+    if !supports_non_utf8(&root) {
+        return;
+    }
     // A crate whose name is not UTF-8: its finding is advice only (as a
     // volume a container started using would be). Make the scan's copy
     // removable, as if it changed between the scan and `p`.
@@ -2591,7 +2604,9 @@ fn marked_bytes_count_a_separately_mounted_root_on_its_own() {
             mount_point: child.clone(),
             fstype: "ext4".into(),
             source: "/dev/fixture".into(),
+            ignore_ownership: false,
         }],
+        ..MountTable::default()
     };
     let opts_scan = dwhy_core::scan::ScanOptions {
         threads: 2,

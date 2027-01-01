@@ -35,7 +35,9 @@ pub fn tree_with_mounted_child(outer: &Path) -> ScanTree {
             mount_point: child.clone(),
             fstype: "ext4".into(),
             source: "/dev/fixture".into(),
+            ignore_ownership: false,
         }],
+        ..MountTable::default()
     };
     let opts = ScanOptions {
         min_dir_bytes: 0,

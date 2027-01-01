@@ -9,6 +9,7 @@ use crate::mounts::{FsStats, Mount, MountTable};
 use crate::report::{
     self, DeletedOpen, DirEntry, DockerUsage, FsReport, Hint, HintKind, RootReport, ScanErrorEntry,
     ScanReport, ScanSummary, SkippedMount, Tool, Totals, Unreadable, UnreadableDir,
+    UnreadableReason,
 };
 use crate::scan::{ScanResult, SkippedRecord, UnreadableRecord};
 use crate::system::{DeletedOpenScan, User};
@@ -145,19 +146,76 @@ const PREFIXES: &[(&str, HintKind, &str)] = &[
     ),
 ];
 
-/// A person's account rather than a system service (Debian/Ubuntu/Fedora
-/// `UID_MIN`..`UID_MAX`, excluding `nobody`).
+/// The first uid of a person's account: Debian/Ubuntu/Fedora's `UID_MIN`, or 501
+/// on macOS.
+const UID_MIN: u32 = if cfg!(target_os = "macos") { 501 } else { 1000 };
+
+/// macOS privacy-protected (TCC) locations below the scanning user's home,
+/// given by each of its names in `homes`, and system locations: kind, path
+/// and detail.
+#[cfg(target_os = "macos")]
+fn macos_protected(p: &Path, homes: &[PathBuf]) -> Option<(HintKind, String, String)> {
+    const HOME_PREFIXES: &[(&str, &str)] = &[
+        ("Library/Mail", "Mail data"),
+        ("Library/Messages", "Messages data"),
+        ("Library/Safari", "Safari data"),
+        ("Library/Containers", "sandboxed app data"),
+        (".Trash", "Trash"),
+    ];
+    for (rel, what) in HOME_PREFIXES {
+        let mut protected = homes.iter().map(|home| home.join(rel));
+        if let Some(prefix) = protected.find(|prefix| p.starts_with(prefix)) {
+            return Some((
+                HintKind::Unreadable,
+                prefix.to_string_lossy().into_owned(),
+                format!(
+                    "macOS privacy controls (TCC) may block access to {what}. Your terminal may need Full Disk Access even with sudo"
+                ),
+            ));
+        }
+    }
+    const ABS_PREFIXES: &[(&str, HintKind, &str)] = &[
+        (
+            "/private/var/db",
+            HintKind::SystemPrivate,
+            "macOS system databases may require root privileges or Full Disk Access",
+        ),
+        (
+            "/System/Volumes",
+            HintKind::SystemPrivate,
+            "macOS system volumes and snapshots",
+        ),
+    ];
+    for (pre, kind, detail) in ABS_PREFIXES {
+        if p.starts_with(pre) && !p.starts_with("/System/Volumes/Data") {
+            return Some((*kind, (*pre).to_string(), (*detail).to_string()));
+        }
+    }
+    None
+}
+
+/// A person's account rather than a system service (`UID_MIN`..`UID_MAX`,
+/// excluding `nobody`).
 fn is_login_user(u: &User) -> bool {
-    (1000..60000).contains(&u.uid) && u.home != Path::new("/")
+    (UID_MIN..60000).contains(&u.uid) && u.home != Path::new("/")
 }
 
 /// Groups unreadable directories on one filesystem into likely locations.
+/// `mounts` gives the other name of the user's home below a macOS firmlink.
+#[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
 pub fn unreadable_hints(
     unreadable: &[&UnreadableRecord],
     users: &[User],
     my_uid: u32,
     docker_hint: bool,
+    mounts: &MountTable,
 ) -> Vec<Hint> {
+    #[cfg(target_os = "macos")]
+    let homes: Vec<PathBuf> = users
+        .iter()
+        .filter(|u| u.uid == my_uid && u.home.is_absolute() && u.home != Path::new("/"))
+        .flat_map(|u| mounts.spellings(&u.home))
+        .collect();
     let mut groups: BTreeMap<(u8, String), (HintKind, String, u64)> = BTreeMap::new();
     let mut other: Vec<&Path> = Vec::new();
     for u in unreadable {
@@ -171,21 +229,23 @@ pub fn unreadable_hints(
                     d.push_str("; `docker system df -v` sizes it without sudo");
                 }
                 (*k, pre.to_string(), d)
-            })
-            .or_else(|| {
-                users
-                    .iter()
-                    .filter(|usr| usr.uid != my_uid && is_login_user(usr))
-                    .filter(|usr| p.starts_with(&usr.home))
-                    .max_by_key(|usr| usr.home.as_os_str().len())
-                    .map(|usr| {
-                        (
-                            HintKind::OtherUserHome,
-                            usr.home.to_string_lossy().into_owned(),
-                            format!("home of user {} (uid {})", usr.name, usr.uid),
-                        )
-                    })
             });
+        #[cfg(target_os = "macos")]
+        let known = known.or_else(|| macos_protected(p, &homes));
+        let known = known.or_else(|| {
+            users
+                .iter()
+                .filter(|usr| usr.uid != my_uid && is_login_user(usr))
+                .filter(|usr| p.starts_with(&usr.home))
+                .max_by_key(|usr| usr.home.as_os_str().len())
+                .map(|usr| {
+                    (
+                        HintKind::OtherUserHome,
+                        usr.home.to_string_lossy().into_owned(),
+                        format!("home of user {} (uid {})", usr.name, usr.uid),
+                    )
+                })
+        });
         match known {
             Some((kind, path, detail)) => {
                 groups
@@ -277,11 +337,16 @@ pub fn fs_hints(
             bytes: None,
         });
     }
-    if matches!(fstype, "btrfs" | "zfs" | "bcachefs") {
+    if matches!(fstype, "btrfs" | "zfs" | "bcachefs" | "apfs") {
+        let detail = if fstype == "apfs" {
+            "APFS local snapshots, purgeable space and filesystem metadata can account for part of the gap. Check `tmutil listlocalsnapshots /`".to_string()
+        } else {
+            format!("{fstype} snapshots and metadata are not visible to a file walk")
+        };
         tail.push(Hint {
             kind: HintKind::FilesystemOverhead,
             path: None,
-            detail: format!("{fstype} snapshots and metadata are not visible to a file walk"),
+            detail,
             unreadable_dirs: 0,
             bytes: None,
         });
@@ -487,7 +552,9 @@ pub fn system_scan_report(result: &ScanResult, mounts: &MountTable) -> ScanRepor
             .unwrap_or_else(|_| "dwhy".into()),
         docker_access: crate::doctor::docker_access(),
     };
-    build_scan_report(result, mounts, &env, &|p| crate::mounts::statvfs(p).ok())
+    build_scan_report(result, mounts, &env, &|p| {
+        crate::mounts::walked_stats(p).ok()
+    })
 }
 
 /// Builds the JSON report. Calls `statvfs` for each filesystem the scan touched.
@@ -499,7 +566,9 @@ pub fn build_scan_report(
 ) -> ScanReport {
     let groups = fs_groups(result, mounts);
     let mut on_fs: Vec<Vec<&UnreadableRecord>> = vec![Vec::new(); groups.len()];
-    for u in &result.unreadable {
+    // What is not on this disk explains none of the gap.
+    let on_disk = |u: &&UnreadableRecord| u.reason != UnreadableReason::Dataless;
+    for u in result.unreadable.iter().filter(on_disk) {
         if let Some(i) = group_of(&groups, result, mounts, u.dev, Some(&u.path)) {
             on_fs[i].push(u);
         }
@@ -551,6 +620,12 @@ pub fn build_scan_report(
             // it shows: adding that would count it twice.
             let scanned = match whole_root {
                 None => on_devs(&result.per_dev),
+                // System and Data share a device, but Data is not a bind
+                // of /. The walk already skips duplicate firmlinks. Use its
+                // combined count so hardlinks across roots count once too.
+                Some(_) if m.mount_point == Path::new("/") && !mounts.firmlinks.is_empty() => {
+                    on_devs(&result.per_dev)
+                }
                 Some(w) => {
                     let whole = &result.roots[w].path;
                     let mut others: Vec<(PathBuf, usize)> = roots
@@ -581,7 +656,7 @@ pub fn build_scan_report(
                     let shadowing: Vec<&Mount> = mounts.children_of(&m).collect();
                     fs_hints(
                         g,
-                        unreadable_hints(&on_fs, &env.users, env.uid, env.docker_access),
+                        unreadable_hints(&on_fs, &env.users, env.uid, env.docker_access, mounts),
                         deleted,
                         &shadowing,
                         &m.fstype,
@@ -748,13 +823,13 @@ fn unknown_mount(path: &Path) -> Mount {
             .unwrap_or_else(|| PathBuf::from("/")),
         fstype: "unknown".into(),
         source: "unknown".into(),
+        ignore_ownership: false,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::report::UnreadableReason;
 
     fn rec(p: &str) -> UnreadableRecord {
         UnreadableRecord {
@@ -806,7 +881,7 @@ mod tests {
             rec("/var/lib/gdm3/.cache"),
         ];
         let refs: Vec<&UnreadableRecord> = recs.iter().collect();
-        let h = unreadable_hints(&refs, &users(), 1000, true);
+        let h = unreadable_hints(&refs, &users(), 1000, true, &MountTable::default());
         let kinds: Vec<HintKind> = h.iter().map(|h| h.kind).collect();
         assert_eq!(
             kinds,
@@ -854,5 +929,104 @@ mod tests {
         assert_eq!(h[0].kind, HintKind::Docker);
         assert_eq!(h[1].kind, HintKind::DeletedOpen);
         assert_eq!(h.last().unwrap().kind, HintKind::FilesystemOverhead);
+    }
+
+    #[test]
+    fn apfs_gap_hint_names_snapshots_and_purgeable_space() {
+        let h = fs_hints(10 << 30, Vec::new(), DeletedOpen::default(), &[], "apfs");
+        let hint = h
+            .iter()
+            .find(|h| h.kind == HintKind::FilesystemOverhead)
+            .unwrap();
+        assert!(
+            hint.detail.contains("APFS local snapshots"),
+            "{}",
+            hint.detail
+        );
+        assert!(hint.detail.contains("tmutil"), "{}", hint.detail);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_tcc_paths_get_full_disk_access_hints() {
+        let recs = [
+            rec("/Users/me/Library/Mail/Inbox/blocked"),
+            rec("/Users/me/Library/Containers/app/Data"),
+            rec("/private/var/db/foo"),
+            rec("/System/Volumes/VM/swapfile"),
+            rec("/Users/me/Library/Caches/other"),
+        ];
+        let users = crate::system::parse_passwd(
+            "me:x:501:20::/Users/me:/bin/zsh\nother:x:502:20::/Users/other:/bin/zsh\n",
+        );
+        let refs: Vec<&UnreadableRecord> = recs.iter().collect();
+        let h = unreadable_hints(&refs, &users, 501, false, &MountTable::default());
+        let mail = h
+            .iter()
+            .find(|h| h.path.as_deref() == Some("/Users/me/Library/Mail"))
+            .expect("mail hint");
+        assert!(mail.detail.contains("Full Disk Access"), "{}", mail.detail);
+        assert_eq!(mail.unreadable_dirs, 1);
+        let containers = h
+            .iter()
+            .find(|h| h.path.as_deref() == Some("/Users/me/Library/Containers"))
+            .expect("containers hint");
+        assert!(containers.detail.contains("TCC"), "{}", containers.detail);
+        assert!(
+            h.iter()
+                .any(|h| h.path.as_deref() == Some("/private/var/db"))
+        );
+        assert!(
+            h.iter()
+                .any(|h| h.path.as_deref() == Some("/System/Volumes"))
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_tcc_hints_are_for_the_scanning_users_home_only() {
+        let users = crate::system::parse_passwd(
+            "me:x:501:20::/Users/me:/bin/zsh\nother:x:502:20::/Users/other:/bin/zsh\n",
+        );
+        let mounts = MountTable {
+            firmlinks: vec!["/Users".into()],
+            ..MountTable::default()
+        };
+        let hint = |path: &str, mounts: &MountTable| {
+            let mut h = unreadable_hints(&[&rec(path)], &users, 501, false, mounts);
+            assert_eq!(h.len(), 1, "{path}");
+            h.remove(0)
+        };
+        for path in [
+            "/Users/me/.Trash",
+            "/System/Volumes/Data/Users/me/.Trash",
+            "/System/Volumes/Data/Users/me/Library/Mail",
+        ] {
+            let h = hint(path, &mounts);
+            assert!(h.detail.contains("Full Disk Access"), "{path}: {h:?}");
+            assert_eq!(h.path.as_deref(), Some(path));
+        }
+        for path in [
+            "/foo/bar/.Trash",
+            "/Users/me/code/.Trash",
+            "/Users/me/backup/Library/Mail",
+            "/Users/me/Library/Mailbox",
+            "/Users/other/Library/Mail",
+            "/Users/other/.Trash",
+            "/System/Volumes/Data/Users/other/.Trash",
+        ] {
+            let h = hint(path, &mounts);
+            assert!(!h.detail.contains("Full Disk Access"), "{path}: {h:?}");
+        }
+        assert_eq!(
+            hint("/Users/other/Library/Mail", &mounts).kind,
+            HintKind::OtherUserHome
+        );
+        // Without a firmlink the data volume's `/Users/me` is another directory.
+        let h = hint(
+            "/System/Volumes/Data/Users/me/.Trash",
+            &MountTable::default(),
+        );
+        assert!(!h.detail.contains("Full Disk Access"), "{h:?}");
     }
 }

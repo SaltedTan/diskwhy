@@ -146,7 +146,18 @@ fn read_only_directories_of_ours_are_removed() {
     write(&root.join("locked/secret"), "s");
     let _w = Writable(root.clone());
     fs::set_permissions(root.join("pkg@v1"), fs::Permissions::from_mode(0o555)).unwrap();
-    fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+    let locked = root.join("locked");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    if cfg!(target_os = "macos") {
+        // macOS cannot hold on to a directory that may not be read, so its
+        // mode is not changed and the removal stops there.
+        let err = remove_tree(&root, None, &no_mounts()).unwrap_err();
+        assert!(err.contains("locked"), "{err}");
+        let mode = fs::metadata(&locked).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(locked.join("secret").exists());
+    }
     remove_tree(&root, None, &no_mounts()).unwrap();
     assert!(!root.exists());
 }

@@ -10,12 +10,14 @@
 //!   are never entered, even when crossing filesystems.
 //! * Counts each inode with more than one link once, keyed by (dev, inode).
 //! * Records directories it cannot list or whose entries it cannot stat,
-//!   instead of skipping them silently.
+//!   instead of skipping them silently. One whose entries are not on this
+//!   disk (evicted from iCloud) is not opened, and recorded as well.
 //!
 //! The walk opens directories read-only (`O_NOFOLLOW`) and `fstatat`s each
 //! entry relative to its directory with `AT_SYMLINK_NOFOLLOW`; it never
 //! writes, and changes nothing beyond the atime a directory read may set.
 
+use std::cell::OnceCell;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
@@ -30,9 +32,10 @@ use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 use rustix::fd::OwnedFd;
-use rustix::fs::{AtFlags, FileType, OFlags, RawDir, Stat};
+use rustix::fs::{AtFlags, FileType, OFlags, Stat};
 use rustix::io::Errno;
 
+use crate::fsutil::{self, RawDir, is_dataless, stat_dev};
 use crate::mounts::{self, BtrfsSubvolInfo, MountTable};
 pub use crate::report::{SkipReason, Totals, UnreadableReason};
 use crate::tree::{self, Markers, NO_PARENT, NodeId, NodeTotals, ScanTree, TreeNode};
@@ -162,7 +165,8 @@ impl std::error::Error for ScanError {}
 /// component, and drops roots already covered by another root. A root in a
 /// btrfs snapshot or read-only subvolume below another root, or at or below
 /// a same-device bind mount there, is kept: the walk of the outer root skips
-/// those.
+/// those. On macOS, two names of one directory (`/Users/me` and
+/// `/System/Volumes/Data/Users/me`) are one root, under the shorter name.
 pub fn prepare_roots(paths: &[PathBuf], one_filesystem: bool) -> Result<Vec<PathBuf>, ScanError> {
     prepare_roots_with(
         paths,
@@ -170,7 +174,7 @@ pub fn prepare_roots(paths: &[PathBuf], one_filesystem: bool) -> Result<Vec<Path
         &|| MountTable::read().ok(),
         &mounts::mount_id,
         &mounts::btrfs_subvol_info,
-        &|p| lstat(p).ok().map(|m| m.st_dev),
+        &|p| lstat(p).ok().map(|m| stat_dev(&m)),
     )
 }
 
@@ -184,6 +188,7 @@ fn prepare_roots_with(
     subvol_info: &dyn Fn(&Path, u64) -> Option<BtrfsSubvolInfo>,
     dev_of: &dyn Fn(&Path) -> Option<u64>,
 ) -> Result<Vec<PathBuf>, ScanError> {
+    fsutil::never_materialize();
     let mut out: Vec<(PathBuf, u64)> = Vec::new();
     for p in paths {
         let abs = absolute_nofollow(p).map_err(|source| ScanError::Root {
@@ -194,7 +199,7 @@ fn prepare_roots_with(
             path: p.clone(),
             source,
         })?;
-        out.push((abs, md.st_dev));
+        out.push((abs, stat_dev(&md)));
     }
     Ok(drop_covered(
         out,
@@ -217,15 +222,26 @@ fn drop_covered(
     dev_of: &dyn Fn(&Path) -> Option<u64>,
 ) -> Vec<PathBuf> {
     // Shorter paths first so that ancestors are kept and descendants dropped.
-    out.sort_by_key(|a| a.0.as_os_str().len());
+    let length = |p: &Path| p.as_os_str().len();
+    out.sort_by_key(|a| length(&a.0));
     let mut kept: Vec<(PathBuf, u64)> = Vec::new();
-    let mut table: Option<Option<MountTable>> = None;
+    let table: OnceCell<Option<MountTable>> = OnceCell::new();
+    // macOS firmlinks give a directory two names, which the table tells.
+    let two_names = cfg!(target_os = "macos") && out.len() > 1;
+    if two_names && let Some(t) = table.get_or_init(read_mounts) {
+        // On the data volume an ancestor always has the shorter name.
+        out.sort_by_cached_key(|a| {
+            let [_, on_data] = t.spellings(&a.0);
+            length(&on_data)
+        });
+    }
     for (p, dev) in out {
-        let covered = kept.iter().any(|(k, kdev)| {
+        // `p` and `k` are names of the root looked at and of a kept one.
+        let reached_from = |p: &Path, k: &Path, kdev: &u64| {
             if !p.starts_with(k) {
                 return false;
             }
-            let mounts = table.get_or_insert_with(read_mounts).as_ref();
+            let mounts = table.get_or_init(read_mounts).as_ref();
             // Even with crossing enabled a same-device bind is skipped.
             // Check the entire route, including a bind above the inner root.
             if let Some(t) = mounts {
@@ -252,14 +268,23 @@ fn drop_covered(
             }
             (!one_filesystem
                 || *kdev == dev
-                || mounts.is_some_and(|t| in_nested_subvolume(t, k, &p, dev, mount_id)))
+                || mounts.is_some_and(|t| in_nested_subvolume(t, k, p, dev, mount_id)))
                 && (*kdev == dev
-                    || !in_skipped_subvolume(mounts, (k, *kdev), (&p, dev), subvol_info, dev_of))
+                    || !in_skipped_subvolume(mounts, (k, *kdev), (p, dev), subvol_info, dev_of))
+        };
+        let covered = kept.iter().any(|(k, kdev)| {
+            reached_from(&p, k, kdev)
+                || (two_names
+                    && table.get_or_init(read_mounts).as_ref().is_some_and(|t| {
+                        let (p, k) = (t.spellings(&p), t.spellings(k));
+                        p.iter().zip(&k).any(|(p, k)| reached_from(p, k, kdev))
+                    }))
         });
         if !covered {
             kept.push((p, dev));
         }
     }
+    kept.sort_by_key(|k| length(&k.0));
     kept.into_iter().map(|(p, _)| p).collect()
 }
 
@@ -307,7 +332,7 @@ fn in_skipped_subvolume(
         };
         if let (Some(dev), Some((top, top_dev))) = (dev, below)
             && dev != top_dev
-            && !mounts.is_some_and(|t| t.at(top).is_some())
+            && mounts.is_none_or(|t| t.at(top).is_none())
             && subvol_info(top, top_dev).is_some_and(|i| i.skipped_by_walk())
         {
             return true;
@@ -415,7 +440,7 @@ struct PendingLink {
 impl PendingLink {
     fn new(st: &Stat, name: (u32, u32)) -> PendingLink {
         PendingLink {
-            key: (st.st_dev, st.st_ino),
+            key: (stat_dev(st), st.st_ino),
             allocated: bytes(st),
             apparent: st.st_size as u64,
             nlink: u32::try_from(nlink(st)).unwrap_or(u32::MAX),
@@ -454,6 +479,9 @@ struct Shared<'a> {
     mounts: &'a MountTable,
     mount_points: HashSet<&'a Path>,
     mount_parents: HashSet<&'a Path>,
+    /// Directories of the macOS data volume that another root's walk reaches
+    /// through a firmlink ([`firmlinked_twice`]).
+    firmlinked: HashSet<PathBuf>,
     mount_id: MountId<'a>,
     subvol_info: SubvolInfo<'a>,
     /// Devices found to be reached through a given btrfs mount: nested
@@ -493,6 +521,7 @@ impl<'a> Shared<'a> {
                 .iter()
                 .filter_map(|m| m.mount_point.parent())
                 .collect(),
+            firmlinked: HashSet::new(),
             mount_id,
             subvol_info,
             on_mount: Mutex::default(),
@@ -638,6 +667,9 @@ impl<'a> Shared<'a> {
     /// Decides whether to descend into `path` (on `dev`), found inside a
     /// directory on `parent_dev`.
     fn crosses_boundary(&self, path: &Path, dev: u64, parent_dev: u64) -> Option<SkipReason> {
+        if self.firmlinked.contains(path) {
+            return Some(SkipReason::BindMount);
+        }
         let other_dev = dev != parent_dev;
         // A bind mount of the same filesystem keeps st_dev; the mount table still knows it.
         let is_mount_point = other_dev || self.mount_points.contains(path);
@@ -695,9 +727,15 @@ pub(crate) fn nlink(st: &Stat) -> u64 {
     st.st_nlink as u64
 }
 
+#[cfg(target_os = "linux")]
 fn lstat(path: &Path) -> io::Result<Stat> {
     let fd = mounts::open_nofollow(path, OFlags::PATH)?;
     Ok(rustix::fs::fstat(fd)?)
+}
+
+#[cfg(target_os = "macos")]
+fn lstat(path: &Path) -> io::Result<Stat> {
+    Ok(crate::plan::stat_nofollow(path)?)
 }
 
 /// Counts for one non-directory entry.
@@ -715,6 +753,25 @@ fn leaf_totals(st: &Stat) -> Totals {
     t
 }
 
+/// The directories of the macOS data volume behind firmlinks that the walk
+/// of one of `roots` goes through. A walk of the data volume by its own name
+/// leaves them out, as it would a bind mount: with the roots `/` and
+/// `/System/Volumes/Data`, `/Users` is counted once.
+fn firmlinked_twice(roots: &[PathBuf], mounts: &MountTable) -> HashSet<PathBuf> {
+    if roots.len() < 2 {
+        return HashSet::new();
+    }
+    mounts
+        .firmlinks
+        .iter()
+        .filter(|link| roots.iter().any(|r| link.starts_with(r)))
+        .map(|link| {
+            let [_, on_data] = mounts.spellings(link);
+            on_data
+        })
+        .collect()
+}
+
 /// Scans `roots` (already prepared with [`prepare_roots`]).
 pub fn scan(
     roots: &[PathBuf],
@@ -723,13 +780,15 @@ pub fn scan(
     progress: &Progress,
 ) -> Result<ScanResult, ScanError> {
     let start = Instant::now();
-    let shared = Shared::new(
+    fsutil::never_materialize();
+    let mut shared = Shared::new(
         opts,
         mounts,
         progress,
         &mounts::mount_id,
         &mounts::btrfs_subvol_info,
     );
+    shared.firmlinked = firmlinked_twice(roots, mounts);
 
     let mut builder = rayon::ThreadPoolBuilder::new()
         .stack_size(16 << 20)
@@ -747,7 +806,7 @@ pub fn scan(
             path: root.clone(),
             source,
         })?;
-        shared.note_dev(root, st.st_dev);
+        shared.note_dev(root, stat_dev(&st));
         let id = if FileType::from_raw_mode(st.st_mode) == FileType::Directory {
             pool.install(|| walk_dir(&shared, root.clone(), &st, 0, NO_PARENT))
         } else {
@@ -757,7 +816,7 @@ pub fn scan(
             } else {
                 leaf_totals(&st)
             };
-            shared.add_dev(st.st_dev, own);
+            shared.add_dev(stat_dev(&st), own);
             let id = shared.push_node(
                 TreeNode {
                     parent: NO_PARENT,
@@ -772,7 +831,7 @@ pub fn scan(
                     markers: Markers::empty(),
                     newest_mtime: mtime(&st),
                     shared: 0,
-                    dev: st.st_dev,
+                    dev: stat_dev(&st),
                     ino: st.st_ino,
                 },
                 root.as_os_str().as_bytes(),
@@ -785,7 +844,7 @@ pub fn scan(
             id
         };
         let reached = std::mem::take(&mut *shared.per_dev.lock().unwrap());
-        root_nodes.push((root.clone(), st.st_dev, id, reached));
+        root_nodes.push((root.clone(), stat_dev(&st), id, reached));
     }
 
     let (mut nodes, names) = shared.nodes.into_inner().unwrap();
@@ -1006,7 +1065,7 @@ thread_local! {
 
 /// Walks one directory and, in parallel, its subdirectories. Returns its node id.
 fn walk_dir(sh: &Shared<'_>, path: PathBuf, st: &Stat, depth: u32, parent: u32) -> u32 {
-    let dev = st.st_dev;
+    let dev = stat_dev(st);
     let directory_allocated = bytes(st);
     // Like GNU du (coreutils >= 9.2), a directory's st_size is not counted as
     // apparent size: it is filesystem-specific bookkeeping, not data.
@@ -1023,22 +1082,30 @@ fn walk_dir(sh: &Shared<'_>, path: PathBuf, st: &Stat, depth: u32, parent: u32) 
     // Hardlinked entries, and their names back to back.
     let mut linked: Vec<PendingLink> = Vec::new();
     let mut linked_names: Vec<u8> = Vec::new();
-    match open_dir(&path, st) {
-        Err(e) => {
+    let unreadable = |reason| UnreadableRecord {
+        path: path.clone(),
+        dev,
+        reason,
+        entries_unknown: 0,
+        known_bytes: directory_allocated,
+        owner_uid: st.st_uid,
+    };
+    // Listing an evicted iCloud directory would download it. None of it is on
+    // this disk, but it is not empty either.
+    match (!is_dataless(st)).then(|| open_dir(&path, st)) {
+        None => {
+            let record = unreadable(UnreadableReason::Dataless);
+            sh.unreadable.lock().unwrap().push(record);
+        }
+        Some(Err(e)) => {
             if is_perm(e) {
-                sh.unreadable.lock().unwrap().push(UnreadableRecord {
-                    path: path.clone(),
-                    dev,
-                    reason: UnreadableReason::PermissionDenied,
-                    entries_unknown: 0,
-                    known_bytes: directory_allocated,
-                    owner_uid: st.st_uid,
-                });
+                let record = unreadable(UnreadableReason::PermissionDenied);
+                sh.unreadable.lock().unwrap().push(record);
             } else if e != Errno::NOENT {
                 sh.error(&path, &e.into());
             }
         }
-        Ok(fd) => {
+        Some(Ok(fd)) => {
             let mut denied = 0u64;
             let mut seen = 0u64;
             // Avoid constructing a path for every ordinary file in the scan.
@@ -1075,7 +1142,7 @@ fn walk_dir(sh: &Shared<'_>, path: PathBuf, st: &Stat, depth: u32, parent: u32) 
                             continue;
                         }
                     };
-                    let child_dev = cst.st_dev;
+                    let child_dev = stat_dev(&cst);
                     let ft = FileType::from_raw_mode(cst.st_mode);
                     if has_mounts && child_dev == dev && ft != FileType::Directory {
                         let child = path.join(OsStr::from_bytes(nb));
@@ -1249,8 +1316,8 @@ mod tests {
         let dev = fs::metadata(&root).unwrap().dev();
         let table = MountTable::parse(&format!(
             "2 1 {}:{} /elsewhere {} rw - ext4 /dev/fake rw\n",
-            rustix::fs::major(dev),
-            rustix::fs::minor(dev),
+            crate::fsutil::dev_major(dev),
+            crate::fsutil::dev_minor(dev),
             bind.display()
         ));
         for one_filesystem in [true, false] {
@@ -1568,5 +1635,122 @@ mod tests {
                 paths(&["/mnt/b/snap"])
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn two_names_of_one_directory_are_one_root() {
+        let t = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(t.path()).unwrap();
+        fs::create_dir(root.join("sub")).unwrap();
+        fs::write(root.join("sub/file"), vec![1; 100 << 10]).unwrap();
+        let on_data = Path::new("/System/Volumes/Data").join(root.strip_prefix("/").unwrap());
+        if !on_data.exists() {
+            return;
+        }
+        let (sub, sub_on_data) = (root.join("sub"), on_data.join("sub"));
+        for one_filesystem in [true, false] {
+            for (given, kept) in [
+                ([&root, &on_data], &root),
+                ([&on_data, &root], &root),
+                ([&root, &sub_on_data], &root),
+                ([&sub, &on_data], &on_data),
+            ] {
+                let paths = given.map(PathBuf::clone);
+                let roots = prepare_roots(&paths, one_filesystem).unwrap();
+                assert_eq!(roots, std::slice::from_ref(kept), "{given:?}");
+                let opts = ScanOptions {
+                    one_filesystem,
+                    threads: 2,
+                    ..ScanOptions::default()
+                };
+                let table = MountTable::read().unwrap();
+                let res = scan(&roots, &opts, &table, &Progress::default()).unwrap();
+                assert_eq!(res.totals().files, 1);
+                assert_eq!(res.totals().apparent, 100 << 10);
+            }
+            // Neither holds the other.
+            let other = root.join("other");
+            fs::create_dir_all(&other).unwrap();
+            let roots = prepare_roots(&[other.clone(), sub_on_data.clone()], one_filesystem);
+            assert_eq!(roots.unwrap(), [other, sub_on_data.clone()]);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_data_volume_as_a_root_leaves_out_what_firmlinks_already_reach() {
+        let mut table = MountTable::parse(concat!(
+            "1 0 1:18 / / ro - apfs /dev/disk3s1s1 ro\n",
+            "2 1 1:18 / /System/Volumes/Data rw - apfs /dev/disk3s5 rw\n",
+        ));
+        table.firmlinks = vec!["/Users".into(), "/usr/local".into()];
+        let dev = crate::fsutil::makedev(1, 18);
+        let data = "/System/Volumes/Data";
+        let kept = |roots: &[&str], one_filesystem| {
+            drop_covered(
+                roots.iter().map(|r| (r.into(), dev)).collect(),
+                one_filesystem,
+                &|| Some(table.clone()),
+                &mount_id,
+                &subvol_info,
+                &|_| Some(dev),
+            )
+        };
+        for one_filesystem in [true, false] {
+            let paths = |p: &[&str]| p.iter().map(PathBuf::from).collect::<Vec<_>>();
+            let kept = |roots: &[&str]| kept(roots, one_filesystem);
+            assert_eq!(kept(&["/", "/System/Volumes/Data/Users/me"]), paths(&["/"]));
+            assert_eq!(kept(&["/Users/me", data]), paths(&[data]));
+            // Each holds something the other's walk does not reach.
+            assert_eq!(kept(&["/", data]), paths(&["/", data]));
+            assert_eq!(kept(&["/usr", data]), paths(&["/usr", data]));
+            let odd = "/System/Volumes/Data/other";
+            assert_eq!(kept(&["/", odd]), paths(&["/", odd]));
+        }
+
+        let opts = ScanOptions::default();
+        let progress = Progress::default();
+        let skipped = |roots: &[&str]| {
+            let roots: Vec<PathBuf> = roots.iter().map(PathBuf::from).collect();
+            let mut sh = shared(&opts, &table, &progress);
+            sh.firmlinked = firmlinked_twice(&roots, &table);
+            ["Users", "usr/local", "usr", "other"]
+                .map(|d| sh.crosses_boundary(&Path::new(data).join(d), dev, dev))
+                .map(|s| s == Some(SkipReason::BindMount))
+        };
+        assert_eq!(skipped(&["/", data]), [true, true, false, false]);
+        assert_eq!(skipped(&["/usr", data]), [false, true, false, false]);
+        assert_eq!(skipped(&[data]), [false; 4]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_evicted_icloud_directory_is_recorded_as_unreadable_and_not_listed() {
+        let t = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(t.path()).unwrap();
+        fs::write(root.join("file"), b"data").unwrap();
+        let opts = ScanOptions::default();
+        let table = MountTable::default();
+        // Only the system can set the flag on disk, so set it on the stat.
+        let entries = |flags: u32| {
+            let mut st = lstat(&root).unwrap();
+            st.st_flags |= flags;
+            let progress = Progress::default();
+            let sh = shared(&opts, &table, &progress);
+            walk_dir(&sh, root.clone(), &st, 0, NO_PARENT);
+            assert_eq!(sh.error_count.load(Ordering::Relaxed), 0);
+            assert_eq!(sh.nodes.lock().unwrap().0.len(), 1);
+            let unreadable = sh.unreadable.into_inner().unwrap();
+            let reasons: Vec<_> = unreadable.iter().map(|u| (&*u.path, u.reason)).collect();
+            if flags == 0 {
+                assert_eq!(reasons, []);
+            } else {
+                assert_eq!(reasons, [(&*root, UnreadableReason::Dataless)]);
+            }
+            progress.entries.load(Ordering::Relaxed)
+        };
+        assert_eq!(entries(0), 1);
+        assert_eq!(entries(0x4000_0000), 0);
     }
 }

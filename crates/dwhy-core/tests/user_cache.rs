@@ -63,9 +63,9 @@ fn argv(f: &Finding) -> Vec<&str> {
 }
 
 /// A home with a typical set of caches, all last written 3 days ago.
-fn home_with_caches() -> tempfile::TempDir {
+fn home_with_caches() -> (tempfile::TempDir, PathBuf) {
     let d = tempfile::tempdir().unwrap();
-    let h = d.path();
+    let h = fs::canonicalize(d.path()).unwrap();
     write(&h.join(".cache/uv/archive-v0/x/lib.so"), 3 * MB);
     write(&h.join(".cache/pip/http-v2/a/b"), 2 * MB);
     write(&h.join(".npm/_cacache/content-v2/sha512/aa"), 2 * MB);
@@ -86,14 +86,14 @@ fn home_with_caches() -> tempfile::TempDir {
     // Lookalikes: not a known cache; a known name that is too small.
     write(&h.join(".cache/some-app/blob"), 5 * MB);
     write(&h.join(".cache/yarn/v6/tiny"), 1000);
-    age_tree(h, 3);
-    d
+    age_tree(&h, 3);
+    (d, h)
 }
 
 #[test]
 fn finds_known_caches_and_ignores_lookalikes() {
-    let d = home_with_caches();
-    let h = d.path();
+    let (_d, h) = home_with_caches();
+    let h = h.as_path();
     let found = detect(h, &[], &[]);
     let mut paths: Vec<String> = found
         .keys()
@@ -131,8 +131,8 @@ fn finds_known_caches_and_ignores_lookalikes() {
 
 #[test]
 fn tool_native_commands_are_pinned_to_the_measured_directory() {
-    let d = home_with_caches();
-    let h = d.path();
+    let (_d, h) = home_with_caches();
+    let h = h.as_path();
     let found = detect(h, &[], &["uv", "pip", "npm", "go"]);
     let s = |p: &str| h.join(p).display().to_string();
 
@@ -173,8 +173,8 @@ fn tool_native_commands_are_pinned_to_the_measured_directory() {
 
 #[test]
 fn falls_back_to_path_removal_without_the_tool() {
-    let d = home_with_caches();
-    let h = d.path();
+    let (_d, h) = home_with_caches();
+    let h = h.as_path();
     let found = detect(h, &[], &[]);
     let uv = &found[&h.join(".cache/uv")];
     assert_eq!(uv.action.kind, ActionKind::RemovePath);
@@ -187,8 +187,8 @@ fn falls_back_to_path_removal_without_the_tool() {
 
 #[test]
 fn recently_written_caches_are_blocked_not_offered() {
-    let d = home_with_caches();
-    let h = d.path();
+    let (_d, h) = home_with_caches();
+    let h = h.as_path();
     // uv ran a minute ago.
     write(&h.join(".cache/uv/archive-v0/new/file"), 10);
     let found = detect(h, &[], &["uv"]);
@@ -206,7 +206,8 @@ fn recently_written_caches_are_blocked_not_offered() {
 #[test]
 fn environment_overrides_move_the_caches() {
     let d = tempfile::tempdir().unwrap();
-    let h = d.path();
+    let h = fs::canonicalize(d.path()).unwrap();
+    let h = h.as_path();
     write(&h.join("xdg/uv/blob"), 2 * MB);
     write(&h.join("custom-gocache/aa/b"), 2 * MB);
     write(&h.join("gopath1/pkg/mod/m/x.go"), 2 * MB);
@@ -244,7 +245,8 @@ fn environment_overrides_move_the_caches() {
 #[test]
 fn implausible_or_relative_overrides_are_ignored() {
     let d = tempfile::tempdir().unwrap();
-    let h = d.path();
+    let h = fs::canonicalize(d.path()).unwrap();
+    let h = h.as_path();
     write(&h.join("projects/big/file"), 5 * MB);
     write(&h.join(".cache/uv/blob"), 2 * MB);
     age_tree(h, 3);
@@ -265,26 +267,24 @@ fn implausible_or_relative_overrides_are_ignored() {
 fn symlinked_caches_and_caches_outside_the_scan_are_skipped() {
     let d = tempfile::tempdir().unwrap();
     let elsewhere = tempfile::tempdir().unwrap();
-    let h = d.path();
-    write(&elsewhere.path().join("uv/blob"), 3 * MB);
+    let h = fs::canonicalize(d.path()).unwrap();
+    let elsewhere = fs::canonicalize(elsewhere.path()).unwrap();
+    write(&elsewhere.join("uv/blob"), 3 * MB);
     fs::create_dir_all(h.join(".cache")).unwrap();
-    symlink(elsewhere.path().join("uv"), h.join(".cache/uv")).unwrap();
+    symlink(elsewhere.join("uv"), h.join(".cache/uv")).unwrap();
     // GOCACHE points outside the scanned tree.
-    write(&elsewhere.path().join("gocache/x"), 3 * MB);
-    age_tree(h, 3);
-    age_tree(elsewhere.path(), 3);
-    let env = [(
-        "GOCACHE",
-        elsewhere.path().join("gocache").display().to_string(),
-    )];
-    assert!(detect(h, &env, &["uv", "go"]).is_empty());
+    write(&elsewhere.join("gocache/x"), 3 * MB);
+    age_tree(&h, 3);
+    age_tree(&elsewhere, 3);
+    let env = [("GOCACHE", elsewhere.join("gocache").display().to_string())];
+    assert!(detect(&h, &env, &["uv", "go"]).is_empty());
 }
 
 #[test]
 fn no_home_means_no_findings() {
-    let d = home_with_caches();
-    let tree = scan_tree(d.path());
-    let mut c = ctx(d.path(), &[]);
+    let (_d, h) = home_with_caches();
+    let tree = scan_tree(&h);
+    let mut c = ctx(&h, &[]);
     c.home = None;
     assert!(
         UserCache::with_env(Vec::<(String, String)>::new())
@@ -299,7 +299,8 @@ fn non_utf8_variables_are_skipped() {
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
     let d = tempfile::tempdir().unwrap();
-    let h = d.path();
+    let h = fs::canonicalize(d.path()).unwrap();
+    let h = h.as_path();
     write(&h.join("custom-gocache/aa/b"), 2 * MB);
     write(&h.join(".cache/uv/blob"), 2 * MB);
     age_tree(h, 3);
@@ -326,7 +327,8 @@ fn non_utf8_variables_are_skipped() {
 #[test]
 fn bytes_hardlinked_into_projects_are_not_counted() {
     let d = tempfile::tempdir().unwrap();
-    let h = d.path();
+    let h = fs::canonicalize(d.path()).unwrap();
+    let h = h.as_path();
     write(&h.join(".cache/uv/archive-v0/x/lib.so"), 3 * MB);
     write(&h.join(".cache/uv/wheels-v5/w"), 2 * MB);
     fs::create_dir_all(h.join("code/app/.venv/lib")).unwrap();
@@ -354,7 +356,8 @@ fn bytes_hardlinked_into_projects_are_not_counted() {
 #[test]
 fn hugging_face_overrides_never_cover_the_token() {
     let d = tempfile::tempdir().unwrap();
-    let h = d.path();
+    let h = fs::canonicalize(d.path()).unwrap();
+    let h = h.as_path();
     write(
         &h.join(".cache/huggingface/hub/models--a--b/blobs/x"),
         2 * MB,
@@ -370,4 +373,190 @@ fn hugging_face_overrides_never_cover_the_token() {
     let found = detect(h, &env, &[]);
     let paths: Vec<&PathBuf> = found.keys().collect();
     assert_eq!(paths, [&hf_home.join("hub")]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_native_caches_are_detected_with_tiers_and_recent_write_gating() {
+    let d = tempfile::tempdir().unwrap();
+    let h = fs::canonicalize(d.path()).unwrap();
+    let h = h.as_path();
+    write(&h.join("Library/Caches/pip/http-v2/a/b"), 2 * MB);
+    write(&h.join("Library/Caches/go-build/00/abc-d"), 2 * MB);
+    write(&h.join("Library/pnpm/store/v3/index/aa"), 2 * MB);
+    write(&h.join("Library/Caches/Homebrew/downloads/bottle"), 2 * MB);
+    write(
+        &h.join("Library/Developer/Xcode/DerivedData/App-abc/Build"),
+        2 * MB,
+    );
+    write(
+        &h.join("Library/Developer/CoreSimulator/Caches/dyld/abc"),
+        2 * MB,
+    );
+    age_tree(h, 3);
+
+    let found = detect(h, &[], &[]);
+    let mut paths: Vec<String> = found
+        .keys()
+        .map(|p| p.strip_prefix(h).unwrap().display().to_string())
+        .collect();
+    paths.sort();
+    assert_eq!(
+        paths,
+        [
+            "Library/Caches/Homebrew",
+            "Library/Caches/go-build",
+            "Library/Caches/pip",
+            "Library/Developer/CoreSimulator/Caches",
+            "Library/Developer/Xcode/DerivedData",
+            "Library/pnpm/store",
+        ]
+    );
+    // May hold edited package checkouts and test results.
+    let derived = &found[&h.join("Library/Developer/Xcode/DerivedData")];
+    assert_eq!(derived.tier, Tier::Review);
+    assert_eq!(derived.action.kind, ActionKind::Advice);
+    assert_eq!(derived.action.argv, None);
+    assert!(
+        derived.action.text.contains("SourcePackages/checkouts"),
+        "{}",
+        derived.action.text
+    );
+    assert!(
+        derived.recovery.cost.contains("gone for good"),
+        "{}",
+        derived.recovery.cost
+    );
+    for rel in [
+        "Library/Caches/pip",
+        "Library/Caches/go-build",
+        "Library/pnpm/store",
+        "Library/Caches/Homebrew",
+        "Library/Developer/CoreSimulator/Caches",
+    ] {
+        let f = &found[&h.join(rel)];
+        assert_eq!(f.tier, Tier::Regenerable, "{rel}");
+        assert_eq!(f.action.kind, ActionKind::RemovePath, "{rel}");
+        assert!(f.guards.is_empty(), "{rel}");
+    }
+    assert!(
+        found[&h.join("Library/Caches/Homebrew")]
+            .recovery
+            .cost
+            .contains("bottles and sources")
+    );
+    assert!(
+        found[&h.join("Library/Developer/CoreSimulator/Caches")]
+            .recovery
+            .cost
+            .contains("simulator caches")
+    );
+
+    // A recent write blocks only that cache.
+    write(&h.join("Library/Caches/pip/http-v2/new"), 10);
+    let found = detect(h, &[], &[]);
+    let pip = &found[&h.join("Library/Caches/pip")];
+    assert_eq!(pip.tier, Tier::Blocked);
+    assert_eq!(pip.guards.len(), 1);
+    assert_eq!(pip.guards[0].name, "recent-write");
+    assert_eq!(pip.guards[0].status, GuardStatus::Block);
+    assert_eq!(
+        found[&h.join("Library/Caches/go-build")].tier,
+        Tier::Regenerable
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_native_and_xdg_cache_locations_both_work() {
+    let d = tempfile::tempdir().unwrap();
+    let h = fs::canonicalize(d.path()).unwrap();
+    let h = h.as_path();
+    write(&h.join(".cache/pip/x"), 2 * MB);
+    write(&h.join("Library/Caches/pip/y"), 2 * MB);
+    write(&h.join(".local/share/pnpm/store/x"), 2 * MB);
+    write(&h.join("Library/pnpm/store/y"), 2 * MB);
+    age_tree(h, 3);
+    let found = detect(h, &[], &[]);
+    let mut paths: Vec<String> = found
+        .keys()
+        .map(|p| p.strip_prefix(h).unwrap().display().to_string())
+        .collect();
+    paths.sort();
+    assert_eq!(
+        paths,
+        [
+            "Library/Caches/pip",
+            "Library/pnpm/store",
+            ".cache/pip",
+            ".local/share/pnpm/store",
+        ]
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .map(String::from)
+        .collect::<Vec<_>>()
+    );
+
+    // Explicit overrides move the cache and suppress the macOS fallback.
+    let d2 = tempfile::tempdir().unwrap();
+    let h2 = fs::canonicalize(d2.path()).unwrap();
+    let h2 = h2.as_path();
+    write(&h2.join("custom-pip/blob"), 2 * MB);
+    write(&h2.join("Library/Caches/pip/blob"), 2 * MB);
+    age_tree(h2, 3);
+    let env = [("PIP_CACHE_DIR", h2.join("custom-pip").display().to_string())];
+    let found = detect(h2, &env, &[]);
+    let paths: Vec<&PathBuf> = found.keys().collect();
+    assert_eq!(paths, [&h2.join("custom-pip")]);
+
+    // HOMEBREW_CACHE overrides the Homebrew cache location, and only its
+    // default location is ever removed.
+    let d3 = tempfile::tempdir().unwrap();
+    let h3 = fs::canonicalize(d3.path()).unwrap();
+    let h3 = h3.as_path();
+    write(&h3.join("brew-cache/bottle"), 2 * MB);
+    write(&h3.join("Library/Caches/Homebrew/bottle"), 2 * MB);
+    age_tree(h3, 3);
+    let env = [(
+        "HOMEBREW_CACHE",
+        h3.join("brew-cache").display().to_string(),
+    )];
+    let found = detect(h3, &env, &[]);
+    let paths: Vec<&PathBuf> = found.keys().collect();
+    assert_eq!(paths, [&h3.join("brew-cache")]);
+    let native = h3.join("Library/Caches/Homebrew");
+    let env = [("HOMEBREW_CACHE", format!("{}/", native.display()))];
+    let found = detect(h3, &env, &[]);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[&native].action.kind, ActionKind::RemovePath);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_homebrew_cache_override_is_never_offered_for_removal() {
+    let d = tempfile::tempdir().unwrap();
+    let h = fs::canonicalize(d.path()).unwrap();
+    let h = h.as_path();
+    let documents = h.join("Documents");
+    write(&documents.join("thesis.pages"), 2 * MB);
+    write(&documents.join("repo/.git/HEAD"), 10);
+    age_tree(h, 300);
+    let env = [("HOMEBREW_CACHE", documents.display().to_string())];
+    let found = detect(h, &env, &["brew"]);
+    assert_eq!(found.len(), 1);
+    let f = &found[&documents];
+    assert_eq!(f.tier, Tier::Review);
+    assert_eq!(f.action.kind, ActionKind::Advice);
+    assert_eq!(f.action.argv, None);
+    assert!(f.action.text.contains("brew cleanup --prune=all"));
+    assert!(f.reason.contains("may hold more"), "{}", f.reason);
+
+    // A second cache variable must not turn the same advice into removal.
+    let env = [
+        env[0].clone(),
+        ("PIP_CACHE_DIR", documents.display().to_string()),
+    ];
+    let found = detect(h, &env, &["pip"]);
+    assert_eq!(found[&documents].action.kind, ActionKind::Advice);
 }

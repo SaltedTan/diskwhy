@@ -223,12 +223,7 @@ pub(crate) mod tests {
 
     /// Whether process `pid` has exited: no such process, or a zombie.
     pub(crate) fn gone(pid: u32) -> bool {
-        std::fs::read_to_string(format!("/proc/{pid}/stat"))
-            .map(|s| {
-                s.rsplit_once(')')
-                    .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'))
-            })
-            .unwrap_or(true)
+        crate::system::process_gone(pid)
     }
 
     /// Polls for `pred` up to `limit`.

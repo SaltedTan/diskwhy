@@ -132,7 +132,8 @@ fn tc(name: &str) -> String {
 #[test]
 fn rust_toolchains_default_pins_and_newest() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let names = [
         tc("stable"),
         tc("nightly"),
@@ -197,7 +198,8 @@ fn rust_toolchains_default_pins_and_newest() {
 #[test]
 fn rustup_command_overrides_and_rustup_home() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let r = home.join("rh");
     text(
         &r.join("settings.toml"),
@@ -240,7 +242,8 @@ fn rustup_command_overrides_and_rustup_home() {
 #[test]
 fn channel_pins_do_not_match_dated_toolchains() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let r = rustup_home(
         home,
         &tc("stable"),
@@ -274,7 +277,8 @@ fn uv_root(home: &Path) -> PathBuf {
 #[test]
 fn uv_pythons_venvs_pins_and_shims() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let root = uv_root(home);
     let k = |v: &str| format!("cpython-{v}-linux-x86_64-gnu");
     for v in ["3.9.25", "3.10.4", "3.11.2", "3.11.9", "3.12.15", "3.13.1"] {
@@ -354,7 +358,8 @@ fn uv_pythons_venvs_pins_and_shims() {
 #[test]
 fn relative_uv_default_shim_protects_its_interpreter() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let root = uv_root(home);
     let old = "cpython-3.10.1-linux-x86_64-gnu";
     install(&root.join(old));
@@ -374,7 +379,8 @@ fn relative_uv_default_shim_protects_its_interpreter() {
 #[test]
 fn uv_default_shim_keeps_its_python() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let root = uv_root(home);
     let k = |v: &str| format!("cpython-{v}-linux-x86_64-gnu");
     for v in ["3.9.1", "3.10.1", "3.12.1"] {
@@ -415,7 +421,8 @@ fn uv_default_shim_keeps_its_python() {
 /// one project pinning `pin`.
 fn uv_variants(pin: &str) -> (Vec<String>, impl Fn(&str) -> String) {
     let home = tempfile::tempdir().unwrap();
-    let root = uv_root(home.path());
+    let home = fs::canonicalize(home.path()).unwrap();
+    let root = uv_root(&home);
     let k = move |v: &str| s(&root.join(format!("cpython-{v}-linux-x86_64-gnu")));
     for v in [
         "3.13.1",
@@ -425,11 +432,8 @@ fn uv_variants(pin: &str) -> (Vec<String>, impl Fn(&str) -> String) {
     ] {
         install(Path::new(&k(v)));
     }
-    text(
-        &home.path().join("code/p/.python-version"),
-        &format!("{pin}\n"),
-    );
-    (paths(&detect(home.path())), k)
+    text(&home.join("code/p/.python-version"), &format!("{pin}\n"));
+    (paths(&detect(&home)), k)
 }
 
 #[test]
@@ -445,7 +449,8 @@ fn uv_python_pins_match_only_their_variant() {
 fn pyenv_python_pins_match_only_their_variant() {
     for (pin, reported) in [("3.13", "3.13.2t"), ("3.13t", "3.13.1")] {
         let home = tempfile::tempdir().unwrap();
-        let home = home.path();
+        let home = fs::canonicalize(home.path()).unwrap();
+        let home = home.as_path();
         let versions = home.join(".pyenv/versions");
         for v in ["3.13.1", "3.14.0", "3.13.2t", "3.14.0t"] {
             install(&versions.join(v));
@@ -458,7 +463,8 @@ fn pyenv_python_pins_match_only_their_variant() {
 #[test]
 fn pyenv_pypy_prefix_pin_keeps_the_matching_release() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let versions = home.join(".pyenv/versions");
     for v in ["pypy3.9-7.3.15", "pypy3.10-7.3.15", "3.12.1", "3.13-dev"] {
         install(&versions.join(v));
@@ -471,7 +477,8 @@ fn pyenv_pypy_prefix_pin_keeps_the_matching_release() {
 #[test]
 fn uv_key_pin_with_a_platform() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let root = uv_root(home);
     let k = |v: &str| root.join(format!("cpython-{v}-linux-x86_64-gnu"));
     for v in ["3.12.1", "3.12.4", "3.13.0"] {
@@ -487,7 +494,8 @@ fn uv_key_pin_with_a_platform() {
 #[test]
 fn uv_python_install_dir_from_env() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let root = home.join("pythons");
     install(&root.join("cpython-3.10.1-linux-x86_64-gnu"));
     install(&root.join("cpython-3.12.1-linux-x86_64-gnu"));
@@ -505,7 +513,8 @@ fn uv_python_install_dir_from_env() {
 #[test]
 fn pyenv_versions() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let root = home.join(".pyenv");
     for v in ["3.8.18", "3.10.13", "3.11.7", "3.12.1", "pypy3.10-7.3.15"] {
         install(&root.join("versions").join(v));
@@ -528,7 +537,8 @@ fn pyenv_versions() {
 #[test]
 fn nvm_versions_and_aliases() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let root = home.join(".nvm");
     let v = |n: &str| root.join("versions/node").join(n);
     for n in [
@@ -559,7 +569,8 @@ fn nvm_versions_and_aliases() {
 #[test]
 fn nvm_with_an_unresolvable_default_reports_nothing() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let root = home.join(".nvm");
     for n in ["v16.20.2", "v20.18.0"] {
         install(&root.join("versions/node").join(n));
@@ -571,7 +582,8 @@ fn nvm_with_an_unresolvable_default_reports_nothing() {
 #[test]
 fn nvm_project_lts_pin_without_an_alias_file_uses_the_codename() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let root = home.join(".nvm");
     let v = |n: &str| root.join("versions/node").join(n);
     for n in ["v20.18.0", "v22.10.0", "v22.11.0", "v23.1.0"] {
@@ -586,7 +598,8 @@ fn nvm_project_lts_pin_without_an_alias_file_uses_the_codename() {
 #[test]
 fn fnm_versions_and_aliases() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let root = home.join(".local/share/fnm");
     let v = |n: &str| root.join("node-versions").join(n);
     for n in ["v18.20.4", "v20.18.0", "v21.7.3", "v22.11.0"] {
@@ -601,11 +614,57 @@ fn fnm_versions_and_aliases() {
     text(&home.join("code/x/.node-version"), "21\n");
     let found = detect_with(home, home, &[], &[("fnm", "/usr/bin/fnm")]);
     assert_eq!(paths(&found), [s(&v("v18.20.4"))]);
-    assert_eq!(found[0].action.text, "fnm uninstall v18.20.4");
     assert_eq!(
-        found[0].recovery.how.as_deref(),
-        Some("fnm install v18.20.4")
+        found[0].action.text,
+        format!("env FNM_DIR={} fnm uninstall v18.20.4", s(&root))
     );
+    assert_eq!(
+        found[0].recovery.how,
+        Some(format!("env FNM_DIR={} fnm install v18.20.4", s(&root)))
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn fnm_commands_name_the_root_they_were_found_in() {
+    let (_t, home) = common::base();
+    let native = home.join("Library/Application Support/fnm");
+    let xdg = home.join(".local/share/fnm");
+    let versions = ["v18.20.4", "v20.18.0", "v22.11.0"];
+    for (root, default) in [(&native, "v18.20.4"), (&xdg, "v20.18.0")] {
+        for v in versions {
+            install(&root.join("node-versions").join(v).join("installation"));
+        }
+        fs::create_dir_all(root.join("aliases")).unwrap();
+        symlink(
+            root.join("node-versions")
+                .join(default)
+                .join("installation"),
+            root.join("aliases/default"),
+        )
+        .unwrap();
+    }
+    let found = detect_with(&home, &home, &[], &[("fnm", "/usr/bin/fnm")]);
+    // What is the default in one root is unused in the other.
+    assert_eq!(found.len(), 2);
+    for (root, unused) in [(&native, "v20.18.0"), (&xdg, "v18.20.4")] {
+        let path = s(&root.join("node-versions").join(unused));
+        let f = found.iter().find(|f| f.path == path).unwrap();
+        let dir = format!("FNM_DIR={}", s(root));
+        assert_eq!(
+            f.action.argv.as_deref().unwrap(),
+            ["env", &dir, "fnm", "uninstall", unused]
+        );
+        let how = f.recovery.how.as_deref().unwrap();
+        assert!(how.starts_with("env FNM_DIR="), "{how}");
+        assert!(how.contains(&s(root)), "{how}");
+        assert!(how.ends_with(&format!("fnm install {unused}")), "{how}");
+    }
+
+    // The native and XDG locations can be the same directory.
+    let data = s(native.parent().unwrap());
+    let found = detect_with(&home, &home, &[("XDG_DATA_HOME", &data)], &[]);
+    assert_eq!(paths(&found), [s(&native.join("node-versions/v20.18.0"))]);
 }
 
 fn fnm_home(home: &Path, versions: &[&str]) -> PathBuf {
@@ -619,7 +678,8 @@ fn fnm_home(home: &Path, versions: &[&str]) -> PathBuf {
 #[test]
 fn fnm_lts_codename_pin() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let v = fnm_home(home, &["v18.20.4", "v20.17.0", "v20.18.0", "v23.1.0"]);
     // iron is the 20.x LTS line (nodejs.org release schedule).
     text(&home.join("code/x/.nvmrc"), "lts/Iron\n");
@@ -632,7 +692,8 @@ fn fnm_lts_codename_pin() {
 #[test]
 fn fnm_lts_star_pin_keeps_the_newest_even_major() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let v = fnm_home(home, &["v18.20.4", "v20.18.0", "v22.11.0", "v23.1.0"]);
     text(&home.join("code/x/.nvmrc"), "lts/*\n");
     assert_eq!(
@@ -644,7 +705,8 @@ fn fnm_lts_star_pin_keeps_the_newest_even_major() {
 #[test]
 fn fnm_with_an_unknown_lts_codename_reports_nothing() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     fnm_home(home, &["v18.20.4", "v20.18.0", "v23.1.0"]);
     text(&home.join("code/x/.nvmrc"), "lts/zzz\n");
     text(&home.join("code/y/.nvmrc"), "20\n");
@@ -665,7 +727,8 @@ fn go_install(dir: &Path) {
 #[test]
 fn go_sdks() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let sdk = home.join("sdk");
     for n in ["go1.20.14", "go1.21.5", "go1.22.0", "go1.23.4"] {
         go_install(&sdk.join(n));
@@ -687,7 +750,8 @@ fn go_sdks() {
 #[test]
 fn go_sdk_detection_ignores_lookalikes_before_choosing_the_newest() {
     let home = tempfile::tempdir().unwrap();
-    let sdk = home.path().join("sdk");
+    let home = fs::canonicalize(home.path()).unwrap();
+    let sdk = home.join("sdk");
     for name in [
         "go1.20",
         "go1.21.1",
@@ -708,7 +772,7 @@ fn go_sdk_detection_ignores_lookalikes_before_choosing_the_newest() {
     text(&sdk.join("go1.17/VERSION"), "go1.17\n");
     symlink(sdk.join("go1.20/bin"), sdk.join("go1.17/bin")).unwrap();
     assert_eq!(
-        paths(&detect(home.path())),
+        paths(&detect(&home)),
         [s(&sdk.join("go1.20")), s(&sdk.join("go1.22rc1"))]
     );
 }
@@ -716,7 +780,8 @@ fn go_sdk_detection_ignores_lookalikes_before_choosing_the_newest() {
 #[test]
 fn go_on_path_through_a_symlink_keeps_its_sdk() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let sdk = home.join("sdk");
     for n in ["go1.20.14", "go1.21.5", "go1.22.0"] {
         go_install(&sdk.join(n));
@@ -734,7 +799,8 @@ const C3: &str = "3333333333333333333333333333333333333333";
 #[test]
 fn vscode_servers_and_clis() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let root = home.join(".vscode-server");
     let servers = root.join("cli/servers");
     for c in [C1, C2, C3] {
@@ -768,7 +834,8 @@ fn vscode_servers_and_clis() {
 #[test]
 fn vscode_without_lru_keeps_the_newest() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let root = home.join(".vscode-server");
     let old = install(&root.join(format!("bin/{C1}")));
     install(&root.join(format!("bin/{C2}")));
@@ -782,7 +849,8 @@ fn vscode_without_lru_keeps_the_newest() {
 #[test]
 fn notes_unscanned_home_and_skips_small_versions() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let r = rustup_home(
         home,
         &tc("stable"),
@@ -810,7 +878,7 @@ fn notes_unscanned_home_and_skips_small_versions() {
 #[test]
 fn shell_quotes_paths() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path().join("it's home");
+    let home = fs::canonicalize(home.path()).unwrap().join("it's home");
     let sdk = home.join("sdk");
     go_install(&sdk.join("go1.20.1"));
     go_install(&sdk.join("go1.21.1"));
@@ -828,7 +896,8 @@ fn shell_quotes_paths() {
 #[test]
 fn run_with_via_the_registry() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let sdk = home.join("sdk");
     go_install(&sdk.join("go1.20.1"));
     go_install(&sdk.join("go1.21.1"));
@@ -843,7 +912,8 @@ fn run_with_via_the_registry() {
 #[test]
 fn claude_code_versions_keep_current_and_newest() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let dir = home.join(".local/share/claude/versions");
     for v in ["2.1.9", "2.1.10", "2.1.11", "2.1.12"] {
         file(&dir.join(v), 2 * MB);
@@ -988,7 +1058,8 @@ fn old_claude_and_vscode_files_use_their_measured_identity_for_cleanup() {
 #[test]
 fn codex_releases_follow_the_current_link_and_codex_home() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let ch = home.join("codex-home");
     let sa = ch.join("packages/standalone");
     let rel = |v: &str| {
@@ -1014,7 +1085,8 @@ fn codex_releases_follow_the_current_link_and_codex_home() {
 #[test]
 fn t3_runtime_versions_compare_numerically() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let rt = home.join(".t3/runtime");
     let v = |n: &str| rt.join("versions").join(n);
     // 0.1.10 is newer than 0.1.9 even though it sorts first as text.
@@ -1048,7 +1120,8 @@ fn t3_versions(home: &Path) -> impl Fn(&str) -> PathBuf {
 #[test]
 fn t3_version_a_process_runs_is_kept() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let v = t3_versions(home);
     assert_eq!(
         paths(&detect_running(home, &[])),
@@ -1067,7 +1140,8 @@ fn t3_version_a_process_runs_is_kept() {
 #[test]
 fn codex_release_a_process_runs_is_kept() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let sa = home.join(".codex/packages/standalone");
     let rel = |v: &str| {
         sa.join("releases")
@@ -1084,7 +1158,8 @@ fn codex_release_a_process_runs_is_kept() {
 #[test]
 fn claude_code_version_a_process_runs_is_kept() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let dir = home.join(".local/share/claude/versions");
     for v in ["2.1.1", "2.1.10", "2.1.11", "2.1.12"] {
         file(&dir.join(v), 2 * MB);
@@ -1100,7 +1175,8 @@ fn claude_code_version_a_process_runs_is_kept() {
 #[test]
 fn a_process_in_another_version_keeps_only_that_one() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let v = t3_versions(home);
     let found = detect_running(
         home,
@@ -1117,7 +1193,8 @@ fn a_process_in_another_version_keeps_only_that_one() {
 #[test]
 fn reads_running_processes_from_proc() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let v = t3_versions(home);
     // Named sleep: a multi-call coreutils picks the command by name.
     let exe = v("0.1.8-nightly.1").join("sleep");

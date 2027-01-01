@@ -1,7 +1,9 @@
 //! Facts about the running system: host, uid, users, open-but-deleted files.
 
 use std::collections::{HashMap, HashSet};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+#[cfg(any(target_os = "linux", test))]
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
@@ -22,6 +24,29 @@ pub fn uid() -> u32 {
 
 pub fn euid() -> u32 {
     rustix::process::geteuid().as_raw()
+}
+
+/// Whether process `pid` has exited: it no longer exists or is a zombie.
+#[cfg(target_os = "linux")]
+pub fn process_gone(pid: u32) -> bool {
+    match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(s) => s
+            .rsplit_once(')')
+            .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')),
+        Err(e)
+            if e.kind() == io::ErrorKind::NotFound
+                || e.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error()) =>
+        {
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Whether process `pid` has exited: it no longer exists or is a zombie.
+#[cfg(target_os = "macos")]
+pub fn process_gone(pid: u32) -> bool {
+    crate::macos::process_gone(pid)
 }
 
 pub fn create_new_file_nofollow(path: &Path) -> io::Result<fs::File> {
@@ -72,10 +97,17 @@ pub struct User {
 }
 
 /// Users from `/etc/passwd` (empty on error).
+#[cfg(target_os = "linux")]
 pub fn users() -> Vec<User> {
     fs::read_to_string("/etc/passwd")
         .map(|s| parse_passwd(&s))
         .unwrap_or_default()
+}
+
+/// Users from the system's directory services (`getpwent`).
+#[cfg(target_os = "macos")]
+pub fn users() -> Vec<User> {
+    crate::macos::users()
 }
 
 pub fn parse_passwd(s: &str) -> Vec<User> {
@@ -127,7 +159,7 @@ pub fn in_group(gid: u32) -> bool {
 #[derive(Debug, Clone, Default)]
 pub struct DeletedOpenScan {
     pub per_dev: HashMap<u64, DeletedOpen>,
-    /// Processes whose `/proc/<pid>/fd` could not be listed.
+    /// Processes whose open files could not be listed.
     pub processes_unreadable: u64,
 }
 
@@ -142,10 +174,33 @@ impl DeletedOpenScan {
 
 /// Deleted files still held open, from `/proc/*/fd`. Only processes whose
 /// fds this user may inspect are counted, so the figures are a lower bound.
+#[cfg(target_os = "linux")]
 pub fn deleted_open_files() -> DeletedOpenScan {
     deleted_open_files_in(Path::new("/proc"))
 }
 
+/// Deleted files still held open, from `libproc`. Only processes whose fds
+/// this user may inspect are counted, so the figures are a lower bound.
+#[cfg(target_os = "macos")]
+pub fn deleted_open_files() -> DeletedOpenScan {
+    let (files, processes_unreadable) = crate::macos::deleted_files();
+    let mut out = DeletedOpenScan {
+        processes_unreadable,
+        ..DeletedOpenScan::default()
+    };
+    let mut seen: HashSet<(u64, u64)> = HashSet::new();
+    for f in files {
+        if seen.insert((f.dev, f.ino)) {
+            let e = out.per_dev.entry(f.dev).or_default();
+            e.files += 1;
+            e.bytes += f.bytes;
+        }
+    }
+    out
+}
+
+/// [`deleted_open_files`] from the proc filesystem at `proc`.
+#[cfg(any(target_os = "linux", test))]
 fn deleted_open_files_in(proc: &Path) -> DeletedOpenScan {
     let mut out: HashMap<u64, DeletedOpen> = HashMap::new();
     let mut seen: HashSet<(u64, u64)> = HashSet::new();
@@ -222,12 +277,47 @@ mod tests {
         let fd = dir.path().join("123/fd");
         fs::create_dir_all(&fd).unwrap();
         let deleted = dir.path().join("gone (deleted)");
-        symlink(format!("/proc/self/fd/{}", f.as_raw_fd()), &deleted).unwrap();
+        let fds = if cfg!(target_os = "macos") {
+            "/dev/fd"
+        } else {
+            "/proc/self/fd"
+        };
+        symlink(format!("{fds}/{}", f.as_raw_fd()), &deleted).unwrap();
         symlink(&deleted, fd.join("5")).unwrap();
         symlink(&deleted, fd.join("7")).unwrap();
 
-        let d = deleted_open_files_in(dir.path()).for_dev(md.dev());
+        let d = deleted_open_files_in(dir.path()).for_dev(
+            // macOS gives files seen through /dev/fd the device of /dev.
+            fs::metadata(&deleted).unwrap().dev(),
+        );
         assert_eq!(d.files, 1);
         assert_eq!(d.bytes, md.blocks() * 512);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn counts_a_deleted_file_once_however_often_it_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("gone");
+        let mut f = fs::File::create(&p).unwrap();
+        f.write_all(&vec![7u8; 256 * 1024]).unwrap();
+        f.sync_all().unwrap();
+        let _again = f.try_clone().unwrap();
+        let md = f.metadata().unwrap();
+        let ours = |files: &[crate::macos::DeletedFile]| {
+            files
+                .iter()
+                .filter(|d| (d.dev, d.ino) == (md.dev(), md.ino()))
+                .map(|d| d.bytes)
+                .collect::<Vec<_>>()
+        };
+        assert!(ours(&crate::macos::deleted_files().0).is_empty());
+        fs::remove_file(&p).unwrap();
+        // Another test may fork a child that inherits these for a moment.
+        let found = ours(&crate::macos::deleted_files().0);
+        assert!(found.len() >= 2, "both descriptors: {found:?}");
+        assert!(found.iter().all(|&b| b == md.blocks() * 512));
+        let total = deleted_open_files().for_dev(md.dev());
+        assert!(total.files >= 1 && total.bytes >= md.blocks() * 512);
     }
 }

@@ -11,6 +11,9 @@
 //! - `in-use-open`: a process has a file inside it open, mapped, or as its
 //!   executable. For snap-specific checks, see the Snap revisions decision
 //!   in `docs/DESIGN.md`.
+//!
+//!   Both block when the process list is incomplete, except for
+//!   `snap-revisions`, which is advice only.
 //! - `git-dirty`: a git worktree inside it (or the finding itself) has
 //!   uncommitted changes, untracked files included.
 //! - `git-unpublished`: removing it would lose commits. For a repository
@@ -95,10 +98,11 @@ use std::io::{self, ErrorKind};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{self, AtFlags, FileType, StatxFlags};
+use rustix::fs::{self, FileType};
 use rustix::io::Errno;
 
 use crate::detect::DetectContext;
+use crate::fsutil::stat_dev;
 use crate::gitcmd::Git;
 use crate::mounts::MountTable;
 use crate::plan::{self, Measured};
@@ -116,7 +120,7 @@ type DirectoryIdentity = (u64, u64);
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Proc {
     pub pid: u32,
-    /// Command name (`/proc/<pid>/comm`).
+    /// Command name (`/proc/<pid>/comm` on Linux).
     pub name: String,
     /// Device and inode of the process's filesystem root, when accessible.
     pub root: Option<DirectoryIdentity>,
@@ -132,13 +136,43 @@ pub struct Processes {
     /// Live processes whose path checks were skipped.
     pub unreadable: usize,
     pub proc_dir: Option<PathBuf>,
+    /// Some processes may be missing from `procs`; all of them when it is
+    /// empty.
     pub enumeration_incomplete: bool,
 }
 
 impl Processes {
     /// Reads every process in `/proc` except this one.
+    #[cfg(target_os = "linux")]
     pub fn read() -> Processes {
         Self::read_from(Path::new("/proc"))
+    }
+
+    /// Reads every process except this one through `libproc`. Another
+    /// user's process shows its executable only, and counts as unreadable.
+    #[cfg(target_os = "macos")]
+    pub fn read() -> Processes {
+        let Ok(mut found) = crate::macos::processes() else {
+            return Processes {
+                enumeration_incomplete: true,
+                ..Processes::default()
+            };
+        };
+        found.sort_by_key(|p| p.pid);
+        Processes {
+            unreadable: found.iter().filter(|p| !p.complete).count(),
+            procs: found
+                .into_iter()
+                .map(|p| Proc {
+                    pid: p.pid,
+                    name: p.name,
+                    root: None,
+                    cwd: p.cwd,
+                    open: p.open,
+                })
+                .collect(),
+            ..Processes::default()
+        }
     }
 
     pub fn read_from(proc_dir: &Path) -> Processes {
@@ -217,19 +251,29 @@ impl Processes {
 /// Follow the procfs magic link since readlink can report "/" for different
 /// roots. Ask for cached attributes to avoid forcing a remote filesystem
 /// to refresh them. Permission failures leave the path checks intact.
+#[cfg(target_os = "linux")]
 fn process_root(path: &Path) -> Option<DirectoryIdentity> {
+    use rustix::fs::{AtFlags, StatxFlags};
     match fs::statx(
         fs::CWD,
         path,
         AtFlags::STATX_DONT_SYNC | AtFlags::NO_AUTOMOUNT,
         StatxFlags::INO,
     ) {
-        Ok(st) if st.stx_mask & StatxFlags::INO.bits() != 0 => {
-            Some((fs::makedev(st.stx_dev_major, st.stx_dev_minor), st.stx_ino))
-        }
-        Err(Errno::NOSYS) => fs::stat(path).ok().map(|st| (st.st_dev, st.st_ino)),
+        Ok(st) if st.stx_mask & StatxFlags::INO.bits() != 0 => Some((
+            crate::fsutil::makedev(st.stx_dev_major, st.stx_dev_minor),
+            st.stx_ino,
+        )),
+        Err(Errno::NOSYS) => fs::stat(path).ok().map(|st| (stat_dev(&st), st.st_ino)),
         _ => None,
     }
+}
+
+/// Only for a procfs given to [`Processes::read_from`]; macOS has none.
+#[cfg(target_os = "macos")]
+fn process_root(path: &Path) -> Option<DirectoryIdentity> {
+    let st = fs::stat(path).ok()?;
+    Some((stat_dev(&st), st.st_ino))
 }
 
 fn live_userspace_process(dir: &Path) -> bool {
@@ -406,7 +450,7 @@ pub fn check(findings: &mut [Finding], tree: &ScanTree, ctx: &DetectContext, pro
             let root = PathBuf::from(&f.path);
             if process_guarded(f) {
                 let roots = process_roots(f, &root);
-                results.push(in_use_cwd(&roots.paths, procs));
+                results.push(in_use_cwd(&roots, procs));
                 let open_procs = match &procs.proc_dir {
                     Some(proc_dir) if !roots.snap_mounts.is_empty() => {
                         snap_processes.get_or_init(|| procs.with_roots(proc_dir))
@@ -421,7 +465,7 @@ pub fn check(findings: &mut [Finding], tree: &ScanTree, ctx: &DetectContext, pro
                 if let Measured::Inode(dev, ino) = plan::measured(&f.path, f.file_identity, tree)
                     && let Some(block) = ownership_block(f, (dev, ino), || {
                         mounts
-                            .get_or_init(|| read_mountinfo(Path::new("/proc/self/mountinfo")))
+                            .get_or_init(host_mounts)
                             .as_ref()
                             .map_err(|e| format!("cannot check mount boundaries: {e}"))
                     })
@@ -524,6 +568,8 @@ fn process_guarded(f: &Finding) -> bool {
 struct ProcessRoots {
     paths: Vec<PathBuf>,
     snap_mounts: Vec<PathBuf>,
+    /// The results only inform: the finding has nothing to run.
+    diagnostic: bool,
 }
 
 /// Where `in-use-cwd` and `in-use-open` look: the finding's root, and for
@@ -546,6 +592,11 @@ struct ProcessRoots {
 fn process_roots(f: &Finding, root: &Path) -> ProcessRoots {
     let mut roots = ProcessRoots::default();
     roots.paths.push(root.to_path_buf());
+    // Processes report the kernel's spelling of a path.
+    #[cfg(target_os = "macos")]
+    roots
+        .paths
+        .extend(crate::macos::kernel_path(root).filter(|p| p != root));
     if f.detector == "old-kernels" {
         roots
             .paths
@@ -555,6 +606,7 @@ fn process_roots(f: &Finding, root: &Path) -> ProcessRoots {
     if f.detector != "snap-revisions" {
         return roots;
     }
+    roots.diagnostic = true;
     if let Some((name, rev)) = crate::detectors::SnapRevisions::instance_revision(root) {
         let names = std::iter::once(name).chain(name.split_once('_').map(|(n, _)| n));
         for n in names {
@@ -703,14 +755,34 @@ fn unread_path_note(procs: &Processes) -> String {
     }
 }
 
-fn in_use_cwd(roots: &[PathBuf], procs: &Processes) -> GuardResult {
+/// Missing processes could be using the target even if none listed are.
+fn incomplete_process_list(
+    name: &str,
+    roots: &ProcessRoots,
+    procs: &Processes,
+) -> Option<GuardResult> {
+    (!roots.diagnostic && procs.enumeration_incomplete).then(|| GuardResult {
+        name: name.into(),
+        status: GuardStatus::Block,
+        detail: if procs.procs.is_empty() {
+            "running processes could not be listed".into()
+        } else {
+            "the list of running processes is incomplete".into()
+        },
+    })
+}
+
+fn in_use_cwd(roots: &ProcessRoots, procs: &Processes) -> GuardResult {
+    if let Some(block) = incomplete_process_list("in-use-cwd", roots, procs) {
+        return block;
+    }
     let hits: Vec<&Proc> = procs
         .procs
         .iter()
         .filter(|p| {
             p.cwd
                 .as_deref()
-                .is_some_and(|c| roots.iter().any(|r| c.starts_with(r)))
+                .is_some_and(|c| roots.paths.iter().any(|r| c.starts_with(r)))
         })
         .collect();
     if hits.is_empty() {
@@ -791,6 +863,17 @@ impl<'a> SnapMountEvidence<'a> {
     }
 }
 
+/// The mount table, or an error when any of it could not be read.
+#[cfg(target_os = "linux")]
+fn host_mounts() -> io::Result<MountTable> {
+    read_mountinfo(Path::new("/proc/self/mountinfo"))
+}
+
+#[cfg(target_os = "macos")]
+fn host_mounts() -> io::Result<MountTable> {
+    MountTable::read()
+}
+
 fn read_mountinfo(path: &Path) -> io::Result<MountTable> {
     let bytes = std::fs::read(path)?;
     let table = MountTable::parse_bytes(&bytes);
@@ -805,6 +888,9 @@ fn in_use_open<'a>(
     procs: &'a Processes,
     snap_mount_evidence: &OnceCell<SnapMountEvidence<'a>>,
 ) -> GuardResult {
+    if let Some(block) = incomplete_process_list("in-use-open", roots, procs) {
+        return block;
+    }
     let mut mounts_incomplete = false;
     for mount in &roots.snap_mounts {
         let st = match plan::stat_nofollow(mount) {
@@ -823,7 +909,7 @@ fn in_use_open<'a>(
         let hits: Vec<_> = procs
             .procs
             .iter()
-            .filter(|p| p.root == Some((st.st_dev, st.st_ino)))
+            .filter(|p| p.root == Some((stat_dev(&st), st.st_ino)))
             .collect();
         if !hits.is_empty() {
             return GuardResult {
@@ -844,8 +930,8 @@ fn in_use_open<'a>(
         if evidence
             .host
             .at(mount)
-            .is_some_and(|m| m.is_whole_filesystem() && m.dev() == st.st_dev)
-            && let Some(hits) = evidence.users.get(&st.st_dev)
+            .is_some_and(|m| m.is_whole_filesystem() && m.dev() == stat_dev(&st))
+            && let Some(hits) = evidence.users.get(&stat_dev(&st))
         {
             return GuardResult {
                 name: "in-use-open".into(),
@@ -1188,7 +1274,7 @@ fn no_filters(git: Git<'_>, dir: &Path) -> Result<Vec<String>, String> {
 /// `<git dir>/worktrees/<name>/gitdir` (the path of the worktree's `.git`
 /// file, relative to that admin directory when git wrote it relative).
 fn linked_worktrees(git_dir: &Path) -> Vec<PathBuf> {
-    let Ok(rd) = std::fs::read_dir(git_dir.join("worktrees")) else {
+    let Ok(rd) = crate::fsutil::read_dir(&git_dir.join("worktrees")) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -1453,7 +1539,7 @@ mod tests {
                     .map(|p| format!("36 35 98:0 / {} rw - ext4 /dev/sdb1 rw\n", p.display()))
                     .collect::<String>(),
             );
-            ownership_block(&f, (st.st_dev, st.st_ino), || Ok(&table)).is_some()
+            ownership_block(&f, (stat_dev(&st), st.st_ino), || Ok(&table)).is_some()
         };
         let nested = root.join("sub");
         assert!(!blocked("command", &[&root]));
@@ -1463,5 +1549,136 @@ mod tests {
             assert!(blocked(kind, &[&nested]), "{kind}");
             assert!(blocked(kind, &[&root, &nested]), "{kind}");
         }
+    }
+
+    #[test]
+    fn processes_that_could_not_be_listed_block_unless_there_is_nothing_to_run() {
+        let roots = |diagnostic| ProcessRoots {
+            paths: vec!["/home/me/cache".into()],
+            diagnostic,
+            ..ProcessRoots::default()
+        };
+        let results = |roots: &ProcessRoots, procs: &Processes| {
+            [
+                in_use_cwd(roots, procs),
+                in_use_open(roots, procs, &OnceCell::new()),
+            ]
+        };
+        let none = Processes {
+            enumeration_incomplete: true,
+            ..Processes::default()
+        };
+        for g in results(&roots(false), &none) {
+            assert_eq!(g.status, GuardStatus::Block, "{g:?}");
+            assert!(g.detail.contains("could not be listed"), "{g:?}");
+        }
+        for g in results(&roots(true), &none) {
+            assert_eq!(g.status, GuardStatus::Pass, "{g:?}");
+        }
+        // The missing part of a partial list could include a process using it.
+        let some = Processes {
+            procs: vec![Proc {
+                cwd: Some("/elsewhere".into()),
+                ..Proc::default()
+            }],
+            ..none
+        };
+        for g in results(&roots(false), &some) {
+            assert_eq!(g.status, GuardStatus::Block, "{g:?}");
+            assert!(g.detail.contains("incomplete"), "{g:?}");
+        }
+        for g in results(&roots(false), &Processes::default()) {
+            assert!(!g.detail.contains("incomplete"), "{g:?}");
+        }
+    }
+
+    #[test]
+    fn a_target_on_a_volume_that_ignores_ownership_is_blocked() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let st = plan::stat_nofollow(&root).unwrap();
+        let mut table = MountTable::parse("36 35 98:0 / / rw - apfs /dev/disk9s2 rw\n");
+        for ignored in [false, true] {
+            table.mounts[0].ignore_ownership = ignored;
+            for kind in ["command", "remove_path", "advice"] {
+                let f: Finding = serde_json::from_value(serde_json::json!({
+                    "id": "f", "detector": "user-cache", "path": root, "bytes": 1,
+                    "tier": "regenerable", "reason": "", "guards": [],
+                    "action": { "kind": kind, "text": "", "argv": ["true"] },
+                    "recovery": { "cost": "", "how": null },
+                }))
+                .unwrap();
+                let block = ownership_block(&f, (stat_dev(&st), st.st_ino), || Ok(&table));
+                assert_eq!(block.is_some(), ignored && kind != "advice", "{block:?}");
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_child_process_is_seen_by_its_directory_and_open_and_mapped_files() {
+        use std::process::{Command, Stdio};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let cwd = root.join("cwd");
+        let open = root.join("open");
+        std::fs::create_dir(&cwd).unwrap();
+        std::fs::write(&open, "x").unwrap();
+        let mut child = Command::new("/bin/sleep")
+            .arg("30")
+            .current_dir(&cwd)
+            .stdin(Stdio::from(std::fs::File::open(&open).unwrap()))
+            .spawn()
+            .unwrap();
+        let procs = Processes::read();
+        let seen = procs.procs.iter().find(|p| p.pid == child.id()).cloned();
+        let verdicts = |path: &Path| {
+            let roots = ProcessRoots {
+                paths: vec![path.to_path_buf()],
+                ..ProcessRoots::default()
+            };
+            (
+                in_use_cwd(&roots, &procs).status,
+                in_use_open(&roots, &procs, &OnceCell::new()).status,
+            )
+        };
+        let (on_cwd, on_open) = (verdicts(&cwd), verdicts(&open));
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        let seen = seen.expect("the child is listed");
+        assert_eq!(seen.name, "sleep");
+        assert_eq!(seen.cwd.as_deref(), Some(&*cwd));
+        assert!(seen.open.contains(&open), "{seen:?}");
+        assert!(seen.open.contains(&"/bin/sleep".into()), "{seen:?}");
+        // Only ever a mapping, never an open descriptor.
+        assert!(seen.open.contains(&"/usr/lib/dyld".into()), "{seen:?}");
+        assert_eq!(on_cwd, (GuardStatus::Block, GuardStatus::Pass));
+        assert_eq!(on_open, (GuardStatus::Pass, GuardStatus::Block));
+
+        assert!(!procs.enumeration_incomplete);
+        assert!(procs.procs.iter().all(|p| p.pid != std::process::id()));
+        let gone = Processes::read();
+        assert!(gone.procs.iter().all(|p| p.pid != child.id()));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_root_spelled_through_the_data_volume_is_also_checked_as_processes_name_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let spelled = Path::new("/System/Volumes/Data").join(root.strip_prefix("/").unwrap());
+        if !spelled.exists() {
+            return;
+        }
+        let f: Finding = serde_json::from_value(serde_json::json!({
+            "id": "f", "detector": "user-cache", "path": spelled, "bytes": 1,
+            "tier": "regenerable", "reason": "", "guards": [],
+            "action": { "kind": "remove_path", "text": "", "argv": null },
+            "recovery": { "cost": "", "how": null },
+        }))
+        .unwrap();
+        assert_eq!(process_roots(&f, &spelled).paths, [spelled, root]);
     }
 }

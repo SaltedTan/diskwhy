@@ -159,13 +159,10 @@ fn request_context(policy: &PolicyConfig, fe: &dyn Frontend) -> Result<DetectCon
 pub fn docker_now() -> Result<Arc<docker::Snapshot>> {
     let sock = doctor::docker_socket();
     if !sock.exists {
-        return Err(format!("no Docker socket at {}", sock.path));
+        return Err(sock.missing_reason());
     }
     if !sock.accessible {
-        return Err(format!(
-            "cannot use {} (not root and not in the docker group)",
-            sock.path
-        ));
+        return Err(format!("cannot access Docker socket {}", sock.path));
     }
     docker::Source::socket(Path::new(&sock.path), docker::DEFAULT_TIMEOUT).get()
 }

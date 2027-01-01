@@ -8,6 +8,7 @@
 //!   `~/.local/share/uv/python`) and pyenv versions (`$PYENV_ROOT`, default
 //!   `~/.pyenv`)
 //! - nvm (`$NVM_DIR`, default `~/.nvm`) and fnm (`$FNM_DIR`, default
+//!   `~/Library/Application Support/fnm` on macOS then
 //!   `~/.local/share/fnm`) Node versions
 //! - Go SDKs from `golang.org/dl` (`~/sdk/go<version>`, only when the name is
 //!   a Go release, its `VERSION` file says the same and it holds `bin/go`)
@@ -47,12 +48,12 @@
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::ffi::{OsStr, OsString};
-use std::os::unix::ffi::OsStrExt;
+use std::ffi::OsString;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::detect::{Candidate, DetectContext, Detector, finding_id, rfc3339, shell_quote};
+use crate::fsutil::read_dir;
 use crate::report::{Action, ActionKind, FileIdentity, Finding, Recovery, Tier};
 use crate::tree::{Markers, NodeId, ScanTree};
 use crate::units::human;
@@ -118,6 +119,30 @@ struct Plan {
     how: Option<String>,
 }
 
+/// The executable of every process whose `/proc/<pid>/exe` can be read
+/// (other users' processes can't), without a ` (deleted)` suffix.
+#[cfg(target_os = "linux")]
+fn running_executables() -> Vec<PathBuf> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(rd) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    rd.flatten()
+        .filter(|e| e.file_name().as_bytes().iter().all(u8::is_ascii_digit))
+        .filter_map(|e| std::fs::read_link(e.path().join("exe")).ok())
+        .map(
+            |p| match p.as_os_str().as_bytes().strip_suffix(b" (deleted)") {
+                Some(b) => PathBuf::from(OsStr::from_bytes(b)),
+                None => p,
+            },
+        )
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+use crate::macos::running_executables;
+
 impl Detector for ToolVersions {
     fn name(&self) -> &'static str {
         "tool-versions"
@@ -169,31 +194,17 @@ impl ToolVersions {
     }
 
     /// Takes `exes` as the executables running processes run, instead of
-    /// reading `/proc`.
+    /// asking the system.
     pub fn with_running_exes(mut self, exes: Vec<PathBuf>) -> ToolVersions {
         self.running_exes = Some(exes);
         self
     }
 
-    /// The executable of every process whose `/proc/<pid>/exe` can be read
-    /// (other users' processes can't), without a ` (deleted)` suffix.
     fn running_exes(&self) -> Vec<PathBuf> {
         if let Some(exes) = &self.running_exes {
             return exes.clone();
         }
-        let Ok(rd) = std::fs::read_dir("/proc") else {
-            return Vec::new();
-        };
-        rd.flatten()
-            .filter(|e| e.file_name().as_bytes().iter().all(u8::is_ascii_digit))
-            .filter_map(|e| std::fs::read_link(e.path().join("exe")).ok())
-            .map(
-                |p| match p.as_os_str().as_bytes().strip_suffix(b" (deleted)") {
-                    Some(b) => PathBuf::from(OsStr::from_bytes(b)),
-                    None => p,
-                },
-            )
-            .collect()
+        running_executables()
     }
 
     /// An absolute path from `$name`; relative or empty values are ignored.
@@ -239,9 +250,20 @@ impl ToolVersions {
         self.dir(ctx, "NVM_DIR", ".nvm")
     }
 
-    fn fnm_dir(&self, ctx: &DetectContext) -> Option<PathBuf> {
-        self.var("FNM_DIR")
-            .or_else(|| self.xdg_data(ctx).map(|d| d.join("fnm")))
+    fn fnm_dirs(&self, ctx: &DetectContext) -> Vec<PathBuf> {
+        if let Some(p) = self.var("FNM_DIR") {
+            return vec![p];
+        }
+        let mut out = Vec::new();
+        #[cfg(target_os = "macos")]
+        if let Some(home) = &ctx.home {
+            out.push(home.join("Library/Application Support/fnm"));
+        }
+        if let Some(d) = self.xdg_data(ctx) {
+            out.push(d.join("fnm"));
+        }
+        out.dedup();
+        out
     }
 
     fn vscode_roots(&self, ctx: &DetectContext) -> Vec<PathBuf> {
@@ -276,13 +298,17 @@ impl ToolVersions {
             self.uv_python_dir(ctx),
             self.pyenv_root(ctx).map(|r| r.join("versions")),
             self.nvm_dir(ctx).map(|r| r.join("versions/node")),
-            self.fnm_dir(ctx).map(|r| r.join("node-versions")),
             go_sdk_dir(ctx),
         ]
         .into_iter()
         .flatten()
         .map(|d| (d, 1))
         .collect();
+        out.extend(
+            self.fnm_dirs(ctx)
+                .into_iter()
+                .map(|r| (r.join("node-versions"), 1)),
+        );
         out.extend(self.vscode_roots(ctx).into_iter().map(|d| (d, 3)));
         if let Some(home) = &ctx.home {
             out.extend(
@@ -472,7 +498,7 @@ impl ToolVersions {
         else {
             return Vec::new();
         };
-        let Ok(rd) = std::fs::read_dir(&bin) else {
+        let Ok(rd) = read_dir(&bin) else {
             return Vec::new();
         };
         let root = crate::guard::normalize(root);
@@ -581,7 +607,7 @@ impl ToolVersions {
         let alias_dir = root.join("alias");
         let mut keep = newest(&installs);
         let mut requests: Vec<String> = pins.node.clone();
-        if let Ok(rd) = std::fs::read_dir(&alias_dir) {
+        if let Ok(rd) = read_dir(&alias_dir) {
             for e in rd.flatten() {
                 if e.file_type().is_ok_and(|t| t.is_file())
                     && let Some(text) = read_text(&e.path())
@@ -627,52 +653,56 @@ impl ToolVersions {
         home_scanned: bool,
         out: &mut Vec<Candidate>,
     ) {
-        let Some(root) = self.fnm_dir(ctx) else {
-            return;
-        };
-        let installs = installs_in(tree, &root.join("node-versions"), node_group);
-        if installs.is_empty() {
-            return;
-        }
-        let mut keep = newest(&installs);
-        // Aliases (default included) are links into node-versions/<v>/.
-        for target in symlinks_in(&root.join("aliases")).values() {
-            if let Some(i) = installs.iter().position(|t| &t.name == target) {
-                keep.insert(i);
-            }
-        }
-        for r in &pins.node {
-            match node_resolve(&installs, None, r, 0) {
-                Some(r) => keep.extend(r),
-                None => return,
-            }
-        }
         let fnm = ctx.tool_command("fnm");
-        for (i, t) in installs.iter().enumerate() {
-            if keep.contains(&i) {
+        for root in self.fnm_dirs(ctx) {
+            let installs = installs_in(tree, &root.join("node-versions"), node_group);
+            if installs.is_empty() {
                 continue;
             }
-            let pre = self.env_prefix("FNM_DIR");
-            let cmd = |verb: &str| {
-                let mut v = pre.clone();
-                v.push(fnm.clone().unwrap_or_else(|| "fnm".into()));
-                v.extend([verb.into(), t.name.clone()]);
-                v
-            };
-            let mut cost = "fnm downloads that Node version again; npm packages installed globally under it are not reinstalled".to_string();
-            if !home_scanned {
-                cost.push_str(PINS_NOTE);
+            let mut keep = newest(&installs);
+            // Aliases (default included) are links into node-versions/<v>/.
+            for target in symlinks_in(&root.join("aliases")).values() {
+                if let Some(i) = installs.iter().position(|t| &t.name == target) {
+                    keep.insert(i);
+                }
             }
-            out.extend(self.finding(
-                t,
-                Plan {
-                    what: format!("fnm Node {}", t.name),
-                    why: "not the default or another fnm alias, not named by a .nvmrc/.node-version in the scan, and not the newest installed".into(),
-                    action: command_or_remove(fnm.is_some().then(|| cmd("uninstall")), t),
-                    cost,
-                    how: Some(join_argv(&cmd("install"))),
-                },
-            ));
+            for r in &pins.node {
+                match node_resolve(&installs, None, r, 0) {
+                    Some(r) => keep.extend(r),
+                    None => return,
+                }
+            }
+            for (i, t) in installs.iter().enumerate() {
+                if keep.contains(&i) {
+                    continue;
+                }
+                // Always names the root: fnm picks one of its default
+                // locations itself, and another may hold this version too.
+                let cmd = |verb: &str| {
+                    vec![
+                        "env".into(),
+                        format!("FNM_DIR={}", root.display()),
+                        fnm.clone().unwrap_or_else(|| "fnm".into()),
+                        verb.into(),
+                        t.name.clone(),
+                    ]
+                };
+                let mut cost =
+                    "fnm reinstalls Node. Reinstall any global npm packages separately".to_string();
+                if !home_scanned {
+                    cost.push_str(PINS_NOTE);
+                }
+                out.extend(self.finding(
+                    t,
+                    Plan {
+                        what: format!("fnm Node {}", t.name),
+                        why: "a newer version is installed here and no fnm alias or scanned .nvmrc or .node-version pins this one".into(),
+                        action: command_or_remove(fnm.is_some().then(|| cmd("uninstall")), t),
+                        cost,
+                        how: Some(join_argv(&cmd("install"))),
+                    },
+                ));
+            }
         }
     }
 
@@ -1345,7 +1375,7 @@ fn node_resolve(
 /// `dir` (or the target's file name when it points elsewhere).
 fn symlinks_in(dir: &Path) -> HashMap<String, String> {
     let mut out = HashMap::new();
-    let Ok(rd) = std::fs::read_dir(dir) else {
+    let Ok(rd) = read_dir(dir) else {
         return out;
     };
     for e in rd.flatten() {
@@ -1383,7 +1413,7 @@ fn cli_files(root: &Path) -> Vec<Install> {
 /// Regular files with a single link directly in `dir` that `group` accepts.
 /// The stat used for sizing also supplies the identity and mtime for planning.
 fn files_in(dir: &Path, group: impl Fn(&str) -> Option<(String, Vec<u64>)>) -> Vec<Install> {
-    let Ok(rd) = std::fs::read_dir(dir) else {
+    let Ok(rd) = read_dir(dir) else {
         return Vec::new();
     };
     let mut out = Vec::new();

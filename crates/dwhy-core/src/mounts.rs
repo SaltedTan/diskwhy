@@ -1,4 +1,5 @@
-//! Mount table (`/proc/self/mountinfo`) and `statvfs` figures.
+//! Mount table (`/proc/self/mountinfo`, or `getfsstat` on macOS) and
+//! `statvfs` figures.
 
 use std::ffi::OsString;
 use std::io;
@@ -6,8 +7,10 @@ use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
 use rustix::fd::OwnedFd;
-use rustix::fs::{Mode, OFlags, ResolveFlags};
+use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
+
+use crate::fsutil;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mount {
@@ -22,11 +25,15 @@ pub struct Mount {
     pub mount_point: PathBuf,
     pub fstype: String,
     pub source: String,
+    /// The mount ignores who owns what (macOS `noowners`, the default for
+    /// external disks): every file seems to belong to whoever asks, so
+    /// ownership says nothing there. Always false on Linux.
+    pub ignore_ownership: bool,
 }
 
 impl Mount {
     pub fn dev(&self) -> u64 {
-        rustix::fs::makedev(self.major, self.minor)
+        fsutil::makedev(self.major, self.minor)
     }
 
     pub fn is_virtual(&self) -> bool {
@@ -65,6 +72,12 @@ pub fn is_virtual_fstype(fstype: &str) -> bool {
             | "nsfs"
             | "rpc_pipefs"
             | "selinuxfs"
+            // macOS
+            | "devfs"
+            | "volfs"
+            | "nullfs"
+            | "fdesc"
+            | "devicefs"
     )
 }
 
@@ -72,12 +85,25 @@ pub fn is_virtual_fstype(fstype: &str) -> bool {
 pub struct MountTable {
     /// In mountinfo order; later entries shadow earlier ones at the same mount point.
     pub mounts: Vec<Mount>,
+    /// Directories that show one of the macOS data volume though their path
+    /// is below `/` (`/Users`). Empty elsewhere. They are not mount points:
+    /// both volumes have one `st_dev`, and a walk of `/` goes through them.
+    pub firmlinks: Vec<PathBuf>,
 }
 
+/// Where macOS mounts the volume that firmlinks lead to.
+const DATA_VOLUME: &str = "/System/Volumes/Data";
+
 impl MountTable {
+    #[cfg(target_os = "linux")]
     pub fn read() -> io::Result<Self> {
         let bytes = std::fs::read("/proc/self/mountinfo")?;
         Ok(Self::parse_bytes(&bytes))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn read() -> io::Result<Self> {
+        crate::macos::mount_table()
     }
 
     pub fn parse(s: &str) -> Self {
@@ -90,11 +116,13 @@ impl MountTable {
                 .split(|&b| b == b'\n')
                 .filter_map(parse_line)
                 .collect(),
+            firmlinks: Vec::new(),
         }
     }
 
     /// The mount that `path` (absolute, canonical) lives on: the longest
-    /// mount-point prefix, with later mounts winning ties.
+    /// mount-point prefix, with later mounts winning ties. Below a firmlink
+    /// that is the data volume, unless something is mounted further down.
     pub fn for_path(&self, path: &Path) -> Option<&Mount> {
         let mut best: Option<&Mount> = None;
         for m in &self.mounts {
@@ -108,7 +136,38 @@ impl MountTable {
                 }
             }
         }
+        if let (Some(b), Some(link)) = (best, self.firmlink_above(path))
+            && !b.mount_point.starts_with(link)
+        {
+            return self.at(Path::new(DATA_VOLUME)).or(best);
+        }
         best
+    }
+
+    /// The firmlink that is `path` or an ancestor of it.
+    pub(crate) fn firmlink_above(&self, path: &Path) -> Option<&Path> {
+        self.firmlinks
+            .iter()
+            .map(PathBuf::as_path)
+            .find(|link| path.starts_with(link))
+    }
+
+    /// The two names of `path` when it is at or below a firmlink: as seen
+    /// through the firmlink (`/Users/me`), and on the data volume
+    /// (`/System/Volumes/Data/Users/me`). Otherwise `path` twice.
+    pub(crate) fn spellings(&self, path: &Path) -> [PathBuf; 2] {
+        let on_data = |below: &Path| Path::new(DATA_VOLUME).join(below);
+        if let Ok(below) = path.strip_prefix(DATA_VOLUME) {
+            let through = Path::new("/").join(below);
+            if self.firmlink_above(&through).is_some() {
+                return [through, path.to_path_buf()];
+            }
+        } else if self.firmlink_above(path).is_some()
+            && let Ok(below) = path.strip_prefix("/")
+        {
+            return [path.to_path_buf(), on_data(below)];
+        }
+        [path.to_path_buf(), path.to_path_buf()]
     }
 
     /// The mount mounted exactly at `path`, if any (last one wins).
@@ -153,6 +212,7 @@ fn parse_line(line: &[u8]) -> Option<Mount> {
         mount_point: PathBuf::from(mount_point),
         fstype,
         source,
+        ignore_ownership: false,
     })
 }
 
@@ -185,6 +245,7 @@ pub struct FsStats {
     pub avail: u64,
 }
 
+#[cfg(target_os = "linux")]
 pub fn statvfs(path: &Path) -> io::Result<FsStats> {
     let s = rustix::fs::statvfs(path)?;
     let frsize = if s.f_frsize > 0 {
@@ -199,9 +260,64 @@ pub fn statvfs(path: &Path) -> io::Result<FsStats> {
     })
 }
 
+/// `statfs`, whose block counts are 64-bit (`statvfs` has 32), in units of
+/// `f_bsize`. The volumes of an APFS container share its free space, so the
+/// blocks not free are used by all of them; `used` is this volume's own.
+#[cfg(target_os = "macos")]
+pub fn statvfs(path: &Path) -> io::Result<FsStats> {
+    Ok(volume_stats(path)?.0)
+}
+
+/// [`statvfs`], and whether `used` is the volume's own. When macOS does not
+/// tell, it is what all volumes of the container use.
+#[cfg(target_os = "macos")]
+fn volume_stats(path: &Path) -> io::Result<(FsStats, bool)> {
+    let s = rustix::fs::statfs(path)?;
+    let unit = u64::from(s.f_bsize);
+    let own = crate::macos::mount_point_of(&s).and_then(|m| crate::macos::volume_used(&m));
+    let stats = FsStats {
+        size: s.f_blocks.saturating_mul(unit),
+        used: own.unwrap_or_else(|| s.f_blocks.saturating_sub(s.f_bfree).saturating_mul(unit)),
+        avail: s.f_bavail.saturating_mul(unit),
+    };
+    Ok((stats, own.is_some()))
+}
+
+/// What the system and data volumes use together, each given with whether
+/// the figure is the volume's own. One that is not covers the whole
+/// container, the other volume included, so the two are not added.
+#[cfg(target_os = "macos")]
+fn used_by_both(system: (u64, bool), data: (u64, bool)) -> u64 {
+    if system.1 && data.1 {
+        system.0.saturating_add(data.0)
+    } else {
+        system.0.max(data.0)
+    }
+}
+
+/// The figures a walk from the mount point `path` accounts for.
+#[cfg(target_os = "linux")]
+pub fn walked_stats(path: &Path) -> io::Result<FsStats> {
+    statvfs(path)
+}
+
+/// The figures a walk from the mount point `path` accounts for. That is
+/// [`statvfs`], except at `/`: the walk goes through firmlinks into the data
+/// volume, so `used` includes what that volume uses.
+#[cfg(target_os = "macos")]
+pub fn walked_stats(path: &Path) -> io::Result<FsStats> {
+    let (mut stats, own) = volume_stats(path)?;
+    if let Some(data) = crate::macos::data_volume_below(path) {
+        let (data, data_own) = volume_stats(data)?;
+        stats.used = used_by_both((stats.used, own), (data.used, data_own));
+    }
+    Ok(stats)
+}
+
 /// A queued walk may reopen a path after any of its components changed.
 /// Reject symlinks throughout, including on older kernels without openat2.
 /// O_PATH without O_DIRECTORY may return a handle to a final symlink itself.
+#[cfg(target_os = "linux")]
 pub(crate) fn open_nofollow(path: &Path, access: OFlags) -> Result<OwnedFd, Errno> {
     let flags = access | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     match rustix::fs::openat2(
@@ -209,15 +325,22 @@ pub(crate) fn open_nofollow(path: &Path, access: OFlags) -> Result<OwnedFd, Errn
         path,
         flags,
         Mode::empty(),
-        ResolveFlags::NO_SYMLINKS,
+        rustix::fs::ResolveFlags::NO_SYMLINKS,
     ) {
         Err(Errno::NOSYS | Errno::PERM) => open_by_component(path, flags),
         result => result,
     }
 }
 
+/// Opens `path` without following a symlink in any of its components, which
+/// macOS has to be asked for one at a time.
+#[cfg(target_os = "macos")]
+pub(crate) fn open_nofollow(path: &Path, access: OFlags) -> Result<OwnedFd, Errno> {
+    open_by_component(path, access | OFlags::NOFOLLOW | OFlags::CLOEXEC)
+}
+
 fn open_by_component(path: &Path, flags: OFlags) -> Result<OwnedFd, Errno> {
-    let search = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let search = fsutil::SEARCH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let mut parts = path.components();
     let last = parts.next_back().ok_or(Errno::NOENT)?;
     let Some(first) = parts.next() else {
@@ -238,6 +361,7 @@ fn open_by_component(path: &Path, flags: OFlags) -> Result<OwnedFd, Errno> {
 /// cannot: btrfs mixes each subvolume's id into it.) `None` if `path` is
 /// gone, is no longer on `dev`, or the kernel cannot report mount ids.
 /// Uses a path-only descriptor without following symlinks or triggering an automount.
+#[cfg(target_os = "linux")]
 pub fn mount_id(path: &Path, dev: u64) -> Option<u32> {
     use rustix::fs::{AtFlags, StatxFlags};
     let fd = open_nofollow(path, OFlags::PATH).ok()?;
@@ -249,20 +373,34 @@ pub fn mount_id(path: &Path, dev: u64) -> Option<u32> {
     )
     .ok()?;
     if st.stx_mask & StatxFlags::MNT_ID.bits() == 0
-        || rustix::fs::makedev(st.stx_dev_major, st.stx_dev_minor) != dev
+        || fsutil::makedev(st.stx_dev_major, st.stx_dev_minor) != dev
     {
         return None;
     }
     u32::try_from(st.stx_mnt_id).ok()
 }
 
+/// macOS has no mount ids, and no btrfs subvolumes to tell apart with them.
+#[cfg(target_os = "macos")]
+pub fn mount_id(_: &Path, _: u64) -> Option<u32> {
+    None
+}
+
 /// `BTRFS_SUPER_MAGIC` (`linux/magic.h`), as `statfs` reports it.
+#[cfg(target_os = "linux")]
 const BTRFS_SUPER_MAGIC: u32 = 0x9123_683e;
 
 /// Whether the open file `fd` is on btrfs.
+#[cfg(target_os = "linux")]
 pub fn on_btrfs(fd: impl rustix::fd::AsFd) -> bool {
     // The magic is 32 bits; `f_type`'s width varies by target.
     rustix::fs::fstatfs(fd).is_ok_and(|s| s.f_type as u32 == BTRFS_SUPER_MAGIC)
+}
+
+/// macOS has no btrfs.
+#[cfg(target_os = "macos")]
+pub fn on_btrfs(_: impl rustix::fd::AsFd) -> bool {
+    false
 }
 
 /// What `BTRFS_IOC_GET_SUBVOL_INFO` reports about a btrfs subvolume, as far
@@ -299,6 +437,7 @@ impl BtrfsSubvolInfo {
 }
 
 /// `struct btrfs_ioctl_timespec` (`linux/btrfs.h`).
+#[cfg(target_os = "linux")]
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct BtrfsIoctlTimespec {
@@ -307,6 +446,7 @@ struct BtrfsIoctlTimespec {
 }
 
 /// `struct btrfs_ioctl_get_subvol_info_args` (`linux/btrfs.h`).
+#[cfg(target_os = "linux")]
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct BtrfsIoctlGetSubvolInfoArgs {
@@ -331,12 +471,17 @@ struct BtrfsIoctlGetSubvolInfoArgs {
 }
 
 // The sizes the kernel headers give (the ioctl number encodes the size).
+#[cfg(target_os = "linux")]
 const _: () = assert!(std::mem::size_of::<BtrfsIoctlTimespec>() == 16);
+#[cfg(target_os = "linux")]
 const _: () = assert!(std::mem::size_of::<BtrfsIoctlGetSubvolInfoArgs>() == 504);
+#[cfg(target_os = "linux")]
 const _: () = assert!(std::mem::offset_of!(BtrfsIoctlGetSubvolInfoArgs, flags) == 288);
+#[cfg(target_os = "linux")]
 const _: () = assert!(std::mem::offset_of!(BtrfsIoctlGetSubvolInfoArgs, parent_uuid) == 312);
 
 /// `BTRFS_IOC_GET_SUBVOL_INFO`: `_IOR(0x94, 60, struct btrfs_ioctl_get_subvol_info_args)`.
+#[cfg(target_os = "linux")]
 const BTRFS_IOC_GET_SUBVOL_INFO: rustix::ioctl::Opcode =
     rustix::ioctl::opcode::read::<BtrfsIoctlGetSubvolInfoArgs>(0x94, 60);
 
@@ -346,13 +491,14 @@ const BTRFS_IOC_GET_SUBVOL_INFO: rustix::ioctl::Opcode =
 /// a symlink, or is not readable), is no longer on `dev`, or is not on
 /// btrfs (or the kernel lacks the ioctl). Opens `path` read-only without
 /// following a symlink; the ioctl only reads.
+#[cfg(target_os = "linux")]
 pub fn btrfs_subvol_info(path: &Path, dev: u64) -> Option<BtrfsSubvolInfo> {
     // Not O_PATH: ioctls fail on such descriptors.
     let fd = open_nofollow(path, OFlags::RDONLY | OFlags::DIRECTORY).ok()?;
     // Checked on the open descriptor, so a swap after the caller's stat
     // cannot make this describe another directory, and confirm the
     // descriptor is on btrfs before issuing a btrfs ioctl.
-    if rustix::fs::fstat(&fd).ok()?.st_dev != dev || !on_btrfs(&fd) {
+    if fsutil::stat_dev(&rustix::fs::fstat(&fd).ok()?) != dev || !on_btrfs(&fd) {
         return None;
     }
     let args = get_subvol_info(&fd)?;
@@ -362,6 +508,13 @@ pub fn btrfs_subvol_info(path: &Path, dev: u64) -> Option<BtrfsSubvolInfo> {
     })
 }
 
+/// macOS has no btrfs.
+#[cfg(target_os = "macos")]
+pub fn btrfs_subvol_info(_: &Path, _: u64) -> Option<BtrfsSubvolInfo> {
+    None
+}
+
+#[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 fn get_subvol_info(fd: &rustix::fd::OwnedFd) -> Option<BtrfsIoctlGetSubvolInfoArgs> {
     // SAFETY: the caller checked `on_btrfs(fd)`, the opcode is
@@ -457,6 +610,7 @@ mod tests {
         assert!(open_by_component(&root.join("alias"), flags).is_err());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn mount_id_matches_mountinfo_on_the_same_device_only() {
         let d = tempfile::tempdir().unwrap();
@@ -546,5 +700,77 @@ mod tests {
         assert!(s.size > 0);
         assert!(s.used <= s.size);
         assert!(s.avail <= s.size);
+    }
+
+    #[test]
+    fn firmlinked_paths_belong_to_the_data_volume_unless_something_is_mounted_there() {
+        let mut t = MountTable::parse(concat!(
+            "1 0 1:18 / / ro - apfs /dev/disk3s1s1 ro\n",
+            "2 1 1:18 / /System/Volumes/Data rw - apfs /dev/disk3s5 rw\n",
+            "3 2 1:37 / /Volumes/T7 rw - apfs /dev/disk9s2 rw\n",
+        ));
+        t.firmlinks = vec!["/Users".into(), "/Volumes".into()];
+        let id = |p: &str| t.for_path(Path::new(p)).unwrap().id;
+        assert_eq!(id("/"), 1);
+        assert_eq!(id("/usr/lib"), 1);
+        assert_eq!(id("/Usersfoo"), 1);
+        assert_eq!(id("/Users"), 2);
+        assert_eq!(id("/Users/me/x"), 2);
+        assert_eq!(id("/System/Volumes/Data/Users/me"), 2);
+        assert_eq!(id("/Volumes/other"), 2);
+        assert_eq!(id("/Volumes/T7/x"), 3);
+
+        let both = |p: &str| t.spellings(Path::new(p)).map(|p| p.display().to_string());
+        let me = ["/Users/me", "/System/Volumes/Data/Users/me"];
+        assert_eq!(both(me[0]), me);
+        assert_eq!(both(me[1]), me);
+        for p in ["/", "/usr/lib", "/Usersfoo", "/System/Volumes/Data/other"] {
+            assert_eq!(both(p), [p, p]);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn container_wide_figures_are_never_added_up() {
+        assert_eq!(used_by_both((10, true), (200, true)), 210);
+        // 250: what every volume in the container uses.
+        assert_eq!(used_by_both((250, false), (250, false)), 250);
+        assert_eq!(used_by_both((250, false), (200, true)), 250);
+        assert_eq!(used_by_both((10, true), (250, false)), 250);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn statvfs_matches_df() {
+        for path in ["/", "/System/Volumes/Data"] {
+            let df = || -> Option<Vec<u64>> {
+                let out = std::process::Command::new("/bin/df")
+                    .args(["-k", path])
+                    .output()
+                    .ok()?;
+                let text = String::from_utf8(out.stdout).ok()?;
+                text.lines()
+                    .nth(1)?
+                    .split_ascii_whitespace()
+                    .skip(1)
+                    .take(3)
+                    .map(|f| f.parse::<u64>().ok().map(|k| k * 1024))
+                    .collect()
+            };
+            let Some(df) = df() else {
+                continue;
+            };
+            let s = statvfs(Path::new(path)).unwrap();
+            assert_eq!(s.size, df[0], "{path}");
+            // Other processes write meanwhile.
+            let close = |a: u64, b: u64| a.abs_diff(b) < 2 << 30;
+            assert!(close(s.used, df[1]), "{path}: {s:?} {df:?}");
+            assert!(close(s.avail, df[2]), "{path}: {s:?} {df:?}");
+        }
+        let (root, walked) = (
+            statvfs(Path::new("/")).unwrap(),
+            walked_stats(Path::new("/")).unwrap(),
+        );
+        assert!(walked.used >= root.used);
     }
 }

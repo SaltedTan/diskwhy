@@ -43,9 +43,10 @@ use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
-use rustix::fs::{AtFlags, FileType, Mode, OFlags, RawDir, Stat};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat};
 
 use crate::detect::{Candidate, DetectContext, Detector, age, finding_id, rfc3339};
+use crate::fsutil::{RawDir, stat_dev};
 use crate::report::{Finding, Recovery, Tier};
 use crate::scan::{mtime, nlink};
 use crate::tree::{ScanTree, TreeNode};
@@ -203,7 +204,7 @@ impl Journald {
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let root = rustix::fs::open(&self.root, flags, Mode::empty()).ok()?;
         let st = rustix::fs::fstat(&root).ok()?;
-        if (st.st_dev, st.st_ino) != (node.dev, node.ino) {
+        if (stat_dev(&st), st.st_ino) != (node.dev, node.ino) {
             return None;
         }
         let dev = node.dev;
@@ -275,7 +276,7 @@ fn entries(dir: &OwnedFd, dev: u64) -> Vec<(Vec<u8>, Stat)> {
         .filter_map(|n| {
             let st =
                 rustix::fs::statat(dir, OsStr::from_bytes(&n), AtFlags::SYMLINK_NOFOLLOW).ok()?;
-            (st.st_dev == dev).then_some((n, st))
+            (stat_dev(&st) == dev).then_some((n, st))
         })
         .collect()
 }
@@ -371,7 +372,7 @@ fn note_dir(inodes: &mut HashMap<(u64, u64), Inode>, entries: &[(Vec<u8>, Stat)]
 
 /// The entry for the inode `st`.
 fn inode<'a>(inodes: &'a mut HashMap<(u64, u64), Inode>, st: &Stat) -> &'a mut Inode {
-    inodes.entry((st.st_dev, st.st_ino)).or_insert(Inode {
+    inodes.entry((stat_dev(st), st.st_ino)).or_insert(Inode {
         allocated: st.st_blocks.max(0) as u64 * 512,
         nlink: nlink(st),
         mtime: mtime(st),

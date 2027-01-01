@@ -7,6 +7,10 @@ use std::process::{Command, Output};
 
 use serde_json::Value;
 
+#[path = "../../dwhy-core/tests/common/non_utf8.rs"]
+mod non_utf8;
+use non_utf8::supports_non_utf8;
+
 fn dwhy(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_dwhy"))
         .args(args)
@@ -2658,6 +2662,9 @@ fn explain_rejects_non_utf8_paths() {
 
     let data = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
+    if !supports_non_utf8(data.path()) {
+        return;
+    }
     let path = data.path().join(OsStr::from_bytes(b"dir\xff"));
     fs::create_dir(&path).unwrap();
     fs::write(path.join("file"), b"x").unwrap();
@@ -2697,6 +2704,9 @@ fn explain_does_not_alias_a_lossy_finding_to_a_utf8_path() {
     let (_data, root) = cargo_fixture();
     let state = tempfile::tempdir().unwrap();
     let app = Path::new(&root).join("app");
+    if !supports_non_utf8(&app) {
+        return;
+    }
     fs::rename(
         app.join("target"),
         app.join(OsStr::from_bytes(b"target\xff")),

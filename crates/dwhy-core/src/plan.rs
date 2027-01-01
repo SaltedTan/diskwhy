@@ -651,7 +651,7 @@ pub(crate) fn changed_root(path: &Path, inode: Measured, expected_absent: bool) 
             Some(format!("{display} is a symlink now"))
         }
         Ok(_) if expected_absent => Some(format!("{display} reappeared after removal")),
-        Ok(st) if (st.st_dev, st.st_ino) != inode => Some(format!(
+        Ok(st) if (crate::fsutil::stat_dev(&st), st.st_ino) != inode => Some(format!(
             "{display} was replaced after the scan (device/inode differ)"
         )),
         Ok(_) => None,
@@ -667,7 +667,7 @@ pub(crate) fn stat_nofollow(path: &Path) -> Result<Stat, Errno> {
     if parts.next() != Some(Component::RootDir) {
         return Err(Errno::INVAL);
     }
-    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let flags = crate::fsutil::SEARCH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let mut dir = fs::open("/", flags, Mode::empty())?;
     while let Some(part) = parts.next() {
         let Component::Normal(name) = part else {
@@ -1016,5 +1016,30 @@ mod tests {
         }
         // A few percent either way stays in the bucket, mostly.
         assert_eq!(size_bucket(10 << 30), size_bucket((10 << 30) + (100 << 20)));
+    }
+
+    #[test]
+    fn stat_nofollow_sees_links_and_closed_directories_themselves() {
+        use crate::fsutil::tests::WithMode;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let real = root.join("real");
+        std::fs::create_dir_all(real.join("child")).unwrap();
+        std::os::unix::fs::symlink(&real, root.join("link")).unwrap();
+        let kind = |p: &Path| stat_nofollow(p).map(|st| FileType::from_raw_mode(st.st_mode));
+        assert_eq!(kind(Path::new("/")), Ok(FileType::Directory));
+        assert_eq!(kind(&root.join("link")), Ok(FileType::Symlink));
+        assert!(matches!(
+            kind(&root.join("link/child")),
+            Err(Errno::NOTDIR | Errno::LOOP)
+        ));
+        assert_eq!(kind(&root.join("gone")), Err(Errno::NOENT));
+        // Search permission is enough to go through a directory.
+        let searchable = WithMode::new(&real, 0o111);
+        assert_eq!(kind(&real.join("child")), Ok(FileType::Directory));
+        drop(searchable);
+        let _closed = WithMode::new(&real, 0);
+        assert_eq!(kind(&real), Ok(FileType::Directory));
     }
 }

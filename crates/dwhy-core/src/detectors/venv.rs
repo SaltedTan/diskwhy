@@ -137,7 +137,7 @@ struct Project {
 
 impl Project {
     fn read(dir: &Path) -> Project {
-        let mut other_requirements: Vec<String> = std::fs::read_dir(dir)
+        let mut other_requirements: Vec<String> = crate::fsutil::read_dir(dir)
             .into_iter()
             .flatten()
             .filter_map(|e| {

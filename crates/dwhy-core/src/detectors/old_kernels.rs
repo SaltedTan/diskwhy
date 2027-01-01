@@ -81,6 +81,7 @@ use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 
 use crate::cancel::{self, RunError};
 use crate::detect::{Candidate, DetectContext, Detector, finding_id, rfc3339, shell_quote};
+use crate::fsutil::{SEARCH, stat_dev};
 use crate::report::{Action, ActionKind, Finding, GuardResult, GuardStatus, Recovery, Tier};
 use crate::scan::nlink;
 use crate::tree::{ScanTree, TreeNode};
@@ -801,7 +802,7 @@ fn file_list(ctx: &DetectContext, dpkg: &str, pkgs: &[String]) -> Option<Vec<Vec
 
 // The filesystem
 
-const PATH_DIR: OFlags = OFlags::PATH
+const PATH_DIR: OFlags = SEARCH
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
@@ -902,7 +903,7 @@ fn tally(tree: &ScanTree, paths: &BTreeSet<PathBuf>, root_dir: &Path, root: &Tre
             continue;
         };
         match rustix::fs::fstat(&fd) {
-            Ok(st) if (st.st_dev, st.st_ino) == (node.dev, node.ino) => {}
+            Ok(st) if (stat_dev(&st), st.st_ino) == (node.dev, node.ino) => {}
             _ => continue,
         }
         let under_root = dir.starts_with(root_dir);
@@ -910,11 +911,12 @@ fn tally(tree: &ScanTree, paths: &BTreeSet<PathBuf>, root_dir: &Path, root: &Tre
             let Ok(st) = rustix::fs::statat(&fd, name, AtFlags::SYMLINK_NOFOLLOW) else {
                 continue;
             };
-            if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile || st.st_dev != node.dev
+            if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile
+                || stat_dev(&st) != node.dev
             {
                 continue;
             }
-            let i = inodes.entry((st.st_dev, st.st_ino)).or_insert(Inode {
+            let i = inodes.entry((stat_dev(&st), st.st_ino)).or_insert(Inode {
                 allocated: st.st_blocks.max(0) as u64 * 512,
                 nlink: nlink(&st),
                 names: 0,
@@ -1023,7 +1025,7 @@ impl Detector for OldKernels {
         for u in unames {
             let image = format!("linux-image-{u}");
             if protection.keep.contains(u)
-                || !rows.get(&image).is_some_and(|p| &p.status == b"ii ")
+                || rows.get(&image).is_none_or(|p| &p.status != b"ii ")
                 || !autoremove.contains(&image)
             {
                 continue;

@@ -50,6 +50,7 @@ use rustix::fs::{Mode, Stat};
 
 use super::dir::{DIR_FLAGS, entries, is_regular, subdir};
 use crate::detect::{Candidate, DetectContext, Detector, age, finding_id, rfc3339};
+use crate::fsutil::stat_dev;
 use crate::report::{Finding, Recovery, Tier};
 use crate::scan::{mtime, nlink};
 use crate::tree::{ScanTree, TreeNode};
@@ -208,7 +209,7 @@ impl AptCache {
     fn read(&self, node: &TreeNode) -> Option<Tally> {
         let root = rustix::fs::open(&self.root, DIR_FLAGS, Mode::empty()).ok()?;
         let st = rustix::fs::fstat(&root).ok()?;
-        if (st.st_dev, st.st_ino) != (node.dev, node.ino) {
+        if (stat_dev(&st), st.st_ino) != (node.dev, node.ino) {
             return None;
         }
         let dev = node.dev;
@@ -261,7 +262,7 @@ fn removed_cache(name: &[u8]) -> bool {
 
 /// The entry for the inode `st`.
 fn inode<'a>(inodes: &'a mut HashMap<(u64, u64), Inode>, st: &Stat) -> &'a mut Inode {
-    inodes.entry((st.st_dev, st.st_ino)).or_insert(Inode {
+    inodes.entry((stat_dev(st), st.st_ino)).or_insert(Inode {
         allocated: st.st_blocks.max(0) as u64 * 512,
         nlink: nlink(st),
         mtime: mtime(st),

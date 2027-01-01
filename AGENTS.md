@@ -13,7 +13,7 @@ Working rules for coding agents in this repo. Humans: start at [README.md](READM
 
 ```
 crates/dwhy-core   engine: scan (walker), tree (the ScanTree detectors read: per-dir totals,
-                   markers, newest mtime), mounts (mountinfo, statvfs), account (unaccounted + hints),
+                   markers, newest mtime), mounts (mountinfo or getfsstat, statvfs), account (unaccounted + hints),
                    detect (Detector trait, CATALOG shared with doctor, finding IDs, nesting rule),
                    detectors/ (one file per detector), probes/ (one file per probe; run by scan
                    after the detectors: postgres-wal reads the Engine API and runs read-only psql
@@ -24,6 +24,9 @@ crates/dwhy-core   engine: scan (walker), tree (the ScanTree detectors read: per
                    ready items, audit log), remove (path removal: no symlinks, one filesystem),
                    gitcmd (how diskwhy runs git), cancel (per-session Cancel token and PID-tracked child runner),
                    doctor, system, units,
+                   fsutil (what differs between Linux and macOS below the walker: st_dev as u64, makedev,
+                   search-only opens, directory listing, dataless files), macos (macOS only, and the only
+                   place for its FFI: getfsstat and firmlinks, libproc, getpwent, per-volume usage),
                    report (diskwhy/v1 serde types: scan, plan, apply report, audit record, snapshot),
                    snapshot (scan --snapshot: build, save gzip JSON under the state dir, list, prune, load),
                    growth (diff: compare snapshots; watch: rates over a short window;

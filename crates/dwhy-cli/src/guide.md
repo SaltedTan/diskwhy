@@ -65,6 +65,8 @@ estimate, see `findings_summary.reclaimable_bytes` or the dry run's `would_free`
 - Every action `apply` runs is logged; `apply --json` names the file as `audit_log`.
   `dwhy audit --json` (`--limit N`) reads it.
 - `dwhy doctor --json` shows which tools, detectors and probes are available.
+- On macOS, APFS clones can make cleanup estimates too high. Privacy controls can
+  hide directories even with `sudo`. Check `scan.unreadable` for gaps in coverage.
 
 ## Exit codes
 

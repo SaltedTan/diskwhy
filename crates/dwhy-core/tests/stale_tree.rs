@@ -77,7 +77,8 @@ fn builtin_list_is_what_was_decided() {
 #[test]
 fn stale_dirs_in_a_busy_location() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let loc = home.join(".t3/scratch-virgil");
     let old = item(&loc.join("jvm-464"), 3 * MB, OLD);
     item(&loc.join("jvm-465"), 3 * MB, 1);
@@ -117,7 +118,8 @@ fn stale_dirs_in_a_busy_location() {
 #[test]
 fn a_location_stale_as_a_whole_is_one_finding() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let loc = home.join(".t3/scratch-council-pilot");
     file(&loc.join("dl/a.bin"), 2 * MB);
     file(&loc.join("runs/b.bin"), 2 * MB);
@@ -140,7 +142,8 @@ fn a_location_stale_as_a_whole_is_one_finding() {
 #[test]
 fn every_builtin_location() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let mut want = Vec::new();
     for loc in [
         "scratch",
@@ -160,7 +163,8 @@ fn every_builtin_location() {
 #[test]
 fn lookalikes_are_ignored() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     // Not a built-in location: the pattern needs `scratch-` plus a name, and
     // only at the home directory's top level or in ~/.t3.
     for loc in [
@@ -196,7 +200,8 @@ fn lookalikes_are_ignored() {
 #[test]
 fn threshold_boundary() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let loc = home.join("scratch");
     let stale = item(&loc.join("eight"), 2 * MB, SCRATCH_STALE_DAYS as u64 + 1);
     item(&loc.join("six"), 2 * MB, SCRATCH_STALE_DAYS as u64 - 1);
@@ -207,7 +212,8 @@ fn threshold_boundary() {
 #[test]
 fn one_recent_write_keeps_a_directory() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let loc = home.join("scratch");
     let d = item(&loc.join("busy"), 2 * MB, OLD);
     file(&d.join("deep/new.log"), 10);
@@ -219,7 +225,8 @@ fn one_recent_write_keeps_a_directory() {
 #[test]
 fn marked_location_anywhere() {
     let base = tempfile::tempdir().unwrap();
-    let base = base.path();
+    let base = fs::canonicalize(base.path()).unwrap();
+    let base = base.as_path();
     let loc = base.join("work/sandbox");
     file(&loc.join(SCRATCH_MARKER), 0);
     let old = item(&loc.join("try-1"), 2 * MB, OLD);
@@ -245,7 +252,8 @@ fn marked_location_anywhere() {
 #[test]
 fn marker_in_a_builtin_location_does_not_duplicate() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let loc = home.join("scratch");
     file(&loc.join(SCRATCH_MARKER), 0);
     let old = item(&loc.join("old"), 2 * MB, OLD);
@@ -255,7 +263,8 @@ fn marker_in_a_builtin_location_does_not_duplicate() {
 #[test]
 fn location_outside_the_scan_is_not_looked_at() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let loc = home.join("scratch");
     item(&loc.join("old"), 2 * MB, OLD);
     file(&loc.join("fresh.txt"), 10);
@@ -270,7 +279,8 @@ fn location_outside_the_scan_is_not_looked_at() {
 #[test]
 fn hardlinked_bytes_are_named_and_not_counted() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let loc = home.join("scratch");
     let d = loc.join("linked");
     file(&d.join("own.bin"), 2 * MB);
@@ -299,7 +309,8 @@ fn hardlinked_bytes_are_named_and_not_counted() {
 #[test]
 fn paths_are_shell_quoted() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let loc = home.join("scratch");
     let d = item(&loc.join("it's old"), 2 * MB, OLD);
     file(&loc.join("fresh.txt"), 10);
@@ -314,7 +325,8 @@ fn paths_are_shell_quoted() {
 #[test]
 fn run_with_keeps_cheaper_findings_inside() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let loc = home.join("scratch");
     let proj = loc.join("proj");
     file(&proj.join("package.json"), 10);
@@ -344,7 +356,8 @@ fn run_with_keeps_cheaper_findings_inside() {
 #[test]
 fn glob_location_scanned_itself() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let loc = home.join(".t3/scratch-a");
     let old = item(&loc.join("old"), 2 * MB, OLD);
     file(&loc.join("fresh.txt"), 10);
@@ -354,7 +367,8 @@ fn glob_location_scanned_itself() {
 #[test]
 fn marked_location_inside_a_location_is_reported_once() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let loc = home.join("scratch");
     file(&loc.join("fresh.txt"), 10);
     let sandbox = loc.join("sandbox");
@@ -389,7 +403,8 @@ fn detect_with(root: &Path, home: Option<&Path>, paths: &[&str], days: i64) -> V
 #[test]
 fn configured_scratch_paths() {
     let base = tempfile::tempdir().unwrap();
-    let base = base.path();
+    let base = fs::canonicalize(base.path()).unwrap();
+    let base = base.as_path();
     let home = base.join("home");
     // Absolute, ~/…, relative to home, and a trailing * prefix.
     let abs = base.join("srv/scratch");
@@ -440,7 +455,8 @@ fn configured_scratch_paths() {
 #[test]
 fn configured_stale_days() {
     let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
     let loc = home.join("scratch");
     let ten = item(&loc.join("ten"), 2 * MB, 10);
     let twenty = item(&loc.join("twenty"), 2 * MB, 20);

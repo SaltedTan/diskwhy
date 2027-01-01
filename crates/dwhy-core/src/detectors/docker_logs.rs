@@ -27,6 +27,7 @@ use serde::Deserialize;
 
 use crate::detect::{Candidate, DetectContext, Detector, age, finding_id, rfc3339, shell_quote};
 use crate::docker::{Api, GetError};
+use crate::fsutil::stat_dev;
 use crate::report::{Action, ActionKind, FileIdentity, Finding, Recovery, Tier};
 use crate::scan::{mtime, nlink};
 use crate::tree::{NodeId, ScanTree};
@@ -281,7 +282,7 @@ fn big_logs(
             Err(_) => continue,
         };
         if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile
-            || st.st_dev != n.dev
+            || stat_dev(&st) != n.dev
             || nlink(&st) != 1
         {
             continue;
@@ -310,14 +311,14 @@ fn open_measured(path: &Path, tree: &ScanTree, node: NodeId) -> Option<OwnedFd> 
     let fd = rustix::fs::open(path, DIR_FLAGS, Mode::empty()).ok()?;
     let st = rustix::fs::fstat(&fd).ok()?;
     let n = tree.node(node);
-    ((st.st_dev, st.st_ino) == (n.dev, n.ino)).then_some(fd)
+    ((stat_dev(&st), st.st_ino) == (n.dev, n.ino)).then_some(fd)
 }
 
 /// The directory `name` in `dir`, when it is the inode `(dev, ino)`.
 fn subdir(dir: &OwnedFd, name: &[u8], (dev, ino): (u64, u64)) -> Option<OwnedFd> {
     let fd = rustix::fs::openat(dir, OsStr::from_bytes(name), DIR_FLAGS, Mode::empty()).ok()?;
     let st = rustix::fs::fstat(&fd).ok()?;
-    ((st.st_dev, st.st_ino) == (dev, ino)).then_some(fd)
+    ((stat_dev(&st), st.st_ino) == (dev, ino)).then_some(fd)
 }
 
 /// A `json-file` size option that caps the file: set, and not `-1` or empty.
@@ -396,7 +397,7 @@ fn candidate(ctx: &DetectContext, c: &Inspect, b: Big) -> Candidate {
     let finding = Finding {
         snap_type: None,
         file_identity: Some(FileIdentity {
-            dev: b.st.st_dev,
+            dev: stat_dev(&b.st),
             ino: b.st.st_ino,
             mtime: mtime(&b.st),
         }),
