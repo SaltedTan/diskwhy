@@ -708,12 +708,9 @@ pub(crate) fn users() -> Vec<User> {
     let mut out: Vec<User> = Vec::new();
     // SAFETY: no arguments; the cursor is ours while `_guard` lives.
     unsafe { libc::setpwent() };
-    loop {
-        // SAFETY: as above. The result is null or points to an entry valid
-        // until the next call, and is copied before that.
-        let Some(entry) = (unsafe { libc::getpwent().as_ref() }) else {
-            break;
-        };
+    // SAFETY: as above. The result is null or points to an entry valid
+    // until the next call, and is copied before that.
+    while let Some(entry) = unsafe { libc::getpwent().as_ref() } {
         let (Some(name), Some(home)) = (text(entry.pw_name), text(entry.pw_dir)) else {
             continue;
         };
