@@ -39,22 +39,50 @@ jobs:
       - name: Check formatting, lints, tests and crate packaging
         run: bash .github/scripts/check.sh
 
+  validate-macos:
+    name: validate (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting, lints, tests and crate packaging
+        run: bash .github/scripts/check.sh
+
   build:
     name: build (${{ matrix.target }})
-    needs: validate
-    runs-on: ubuntu-latest
+    needs: [validate, validate-macos]
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-musl
+            runner: ubuntu-latest
+            kind: musl
             file_arch: x86-64
             qemu: false
             extra_rustflags: ""
           - target: aarch64-unknown-linux-musl
+            runner: ubuntu-latest
+            kind: musl
             file_arch: ARM aarch64
             qemu: true
             extra_rustflags: "-C linker-flavor=ld.lld -C link-self-contained=yes -C target-feature=+crt-static"
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+            kind: macos
+            file_arch: arm64
+            run_binaries: true
+            extra_rustflags: ""
+          - target: x86_64-apple-darwin
+            runner: macos-latest
+            kind: macos
+            file_arch: x86_64
+            run_binaries: false
+            extra_rustflags: ""
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -68,11 +96,19 @@ jobs:
           # so the musl target flags are repeated here.
           RUSTFLAGS: -D warnings ${{ matrix.extra_rustflags }}
       - name: Check the binaries are static and run
+        if: matrix.kind == 'musl'
         env:
           TARGET: ${{ matrix.target }}
           FILE_ARCH: ${{ matrix.file_arch }}
           QEMU: ${{ matrix.qemu }}
         run: bash .github/scripts/check-musl.sh
+      - name: Check the binaries are self-contained and run
+        if: matrix.kind == 'macos'
+        env:
+          TARGET: ${{ matrix.target }}
+          FILE_ARCH: ${{ matrix.file_arch }}
+          RUN_BINARIES: ${{ matrix.run_binaries }}
+        run: bash .github/scripts/check-macos.sh
       - name: Package tarball
         shell: bash
         env:
@@ -88,15 +124,32 @@ jobs:
           fi
           staging="staging/dwhy-${version}-${TARGET}"
           mkdir -p "$staging/skills/diskwhy" "$staging/docs" dist
-          install -m 0755 "$bin" "$staging/dwhy"
-          install -m 0755 "$mcp_bin" "$staging/dwhy-mcp"
-          cp skills/diskwhy/SKILL.md "$staging/skills/diskwhy/"
-          cp README.md "$staging/"
-          cp LICENSE-MIT LICENSE-APACHE "$staging/"
-          cp docs/*.md "$staging/docs/"
+          # Preserve symlinks so the tar filter can reject them.
+          cp -P "$bin" "$mcp_bin" README.md LICENSE-MIT LICENSE-APACHE "$staging/"
+          cp -P skills/diskwhy/SKILL.md "$staging/skills/diskwhy/"
+          cp -P docs/*.md "$staging/docs/"
           source_date_epoch=$(git log -1 --format=%ct)
-          tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@${source_date_epoch}" \
-            -C staging -cf - "dwhy-${version}-${TARGET}" | gzip -n > "dist/dwhy-${version}-${TARGET}.tar.gz"
+          # tarfile adds directory entries in sorted order on both platforms.
+          python3 - "$staging" "dist/dwhy-${version}-${TARGET}.tar.gz" "$source_date_epoch" <<'PY'
+          import gzip, os, sys, tarfile
+
+          root, out, epoch = sys.argv[1], sys.argv[2], int(sys.argv[3])
+          base = os.path.basename(root)
+          binaries = {f"{base}/dwhy", f"{base}/dwhy-mcp"}
+
+          def metadata(info):
+              if not (info.isfile() or info.isdir()):
+                  raise SystemExit(f"unexpected archive entry: {info.name}")
+              info.uid = info.gid = 0
+              info.uname = info.gname = ""
+              info.mtime = epoch
+              info.mode = 0o755 if info.isdir() or info.name in binaries else 0o644
+              return info
+
+          with open(out, "wb") as raw, gzip.GzipFile(fileobj=raw, mode="wb", filename="", mtime=0, compresslevel=9) as gz:
+              with tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tar:
+                  tar.add(root, arcname=base, filter=metadata)
+          PY
           root=$(basename "$staging")
           tar -tzf "dist/$root.tar.gz" "$root"/{dwhy,dwhy-mcp,README.md,LICENSE-MIT,LICENSE-APACHE,skills/diskwhy/SKILL.md} \
             "$root"/docs/{DESIGN,COMMERCIAL,ACCEPTANCE-M1,ACCEPTANCE-M3,ACCEPTANCE-M4}.md
@@ -124,8 +177,8 @@ jobs:
           cd dist
           shopt -s nullglob
           files=(dwhy-*.tar.gz)
-          if [ "${#files[@]}" -ne 2 ]; then
-            echo "Expected 2 release tarballs, found ${#files[@]}" >&2
+          if [ "${#files[@]}" -ne 4 ]; then
+            echo "Expected 4 release tarballs, found ${#files[@]}" >&2
             exit 1
           fi
           LC_ALL=C sha256sum "${files[@]}" > SHA256SUMS

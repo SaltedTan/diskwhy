@@ -33,31 +33,41 @@ A plain `du` browser (`gdu`, `ncdu`) shows what is big right now, not what is gr
 
 ## Installation
 
-Linux releases include static `dwhy` and `dwhy-mcp` binaries with no runtime dependencies. On macOS, [build from source with Cargo](#cargo-linux-and-macos). Run `dwhy doctor` to see which optional tools, detectors and probes are available.
+Each [GitHub release](https://github.com/SaltedTan/diskwhy/releases) includes `dwhy`, the optional `dwhy-mcp` server and the agent skill. Linux binaries are statically linked. macOS binaries use system libraries. Run `dwhy doctor` after installation to check which tools, detectors and probes are available.
 
-### Prebuilt static binaries (Linux x86_64 and aarch64)
+### Prebuilt binaries (Linux and macOS)
 
-Download the archive for your architecture (`x86_64-unknown-linux-musl` or `aarch64-unknown-linux-musl`) from GitHub Releases, verify `SHA256SUMS`, and install `dwhy` (and optionally `dwhy-mcp` and `skills/diskwhy/SKILL.md`).
-
-This example is for x86_64 Linux. Set `VERSION` to the release tag, and on aarch64 change `x86_64` to `aarch64` in `root`. The last `install` line adds the MCP server; leave it out if you only want `dwhy`.
+Run this in a new directory. It selects the archive for your system, verifies its SHA-256 checksum and installs both binaries in `~/.local/bin`. Skip the last `install` command if you only want `dwhy`.
 
 ```sh
 (
   set -e
-  VERSION=v0.3.0
-  root="dwhy-$VERSION-x86_64-unknown-linux-musl"
+  VERSION=v0.4.0
+  case "$(uname -s)-$(uname -m)" in
+    Linux-x86_64)  target=x86_64-unknown-linux-musl ;;
+    Linux-aarch64) target=aarch64-unknown-linux-musl ;;
+    Darwin-arm64)  target=aarch64-apple-darwin ;;
+    Darwin-x86_64) target=x86_64-apple-darwin ;;
+    *) echo "No prebuilt binary for this platform" >&2; exit 1 ;;
+  esac
+  root="dwhy-$VERSION-$target"
   archive="$root.tar.gz"
   release="https://github.com/SaltedTan/diskwhy/releases/download/$VERSION"
   curl -fL -o "$archive" "$release/$archive"
   curl -fL -o SHA256SUMS "$release/SHA256SUMS"
-  awk -v file="$archive" '$2 == file { print $1 "  " file }' SHA256SUMS | sha256sum -c -
+  awk -v file="$archive" '$2 == file { print $1 "  " file }' SHA256SUMS > "$archive.sha256"
+  case "$target" in
+    *-darwin) shasum -a 256 -c "$archive.sha256" ;;
+    *-linux-musl) sha256sum -c "$archive.sha256" ;;
+  esac
   tar -xzf "$archive"
-  install -Dm 0755 "$root/dwhy" ~/.local/bin/dwhy
-  install -Dm 0755 "$root/dwhy-mcp" ~/.local/bin/dwhy-mcp
+  mkdir -p "$HOME/.local/bin"
+  install -m 0755 "$root/dwhy" "$HOME/.local/bin/dwhy"
+  install -m 0755 "$root/dwhy-mcp" "$HOME/.local/bin/dwhy-mcp"
 )
 ```
 
-The agent skill is in `skills/diskwhy/` inside the extracted directory. To use it, copy that directory into your agent's skills directory.
+Make sure `~/.local/bin` is on your `PATH`. The agent skill is in `skills/diskwhy/` inside the extracted directory. To use it, copy that directory into your agent's skills directory.
 
 ### Cargo (Linux and macOS)
 
@@ -122,7 +132,7 @@ dwhy guide
 
 Start with `dwhy scan ~` as your usual user. To focus on developer caches, run `dwhy scan ~ --detectors user-cache`.
 
-- **Caches.** `user-cache` checks the macOS locations for CocoaPods, Swift Package Manager, Homebrew, pip, Go, pnpm, Yarn, Playwright and CoreSimulator. The default Homebrew cache (`~/Library/Caches/Homebrew`) is regenerable. A custom `HOMEBREW_CACHE` gets advice only because it may contain unrelated files.
+- **Caches.** `user-cache` checks the macOS locations for CocoaPods, Swift Package Manager, Homebrew, pip, Go, pnpm, Yarn, Playwright and CoreSimulator. The default Homebrew cache (`~/Library/Caches/Homebrew`) is `regenerable`. If `HOMEBREW_CACHE` points elsewhere, `dwhy` gives advice only.
 - **Simulators.** A home scan covers your simulator devices. To include runtime images, run `dwhy scan ~/Library/Developer/CoreSimulator /Library/Developer/CoreSimulator /System/Library/AssetsV2 --detectors ios-simulator`. Deleting a device permanently removes its apps, files and settings.
 - **Xcode and Trash.** Xcode DerivedData and the native Trash (`~/.Trash` and your Trash on mounted volumes) get advice only. Plans leave them out. Check Swift package checkouts for local edits and save any test results you need. Trash age is an estimate based on modification times. Emptying the Trash in Finder affects every mounted volume.
 - **Access.** macOS privacy controls (TCC) can block access to Mail, Messages and other protected directories even with `sudo`. Check `scan.unreadable` in the JSON report. Your terminal may need Full Disk Access under **System Settings → Privacy & Security**. Cleanup also stops on volumes that ignore file ownership (`noowners`).
@@ -172,7 +182,7 @@ Both `dwhy` and `dwhy tui` open the current directory by default. Supply paths a
   - `cargo-target` (`rebuildable`) — Rust `target/` directories next to `Cargo.toml`, removed with `cargo clean`.
   - `node-modules` (`rebuildable`) — outermost `node_modules` next to `package.json` with a lockfile (`npm ci`, `pnpm install`, `yarn install`, `bun install` recovery). A parent lockfile requires confirmed workspace membership. Simple literal paths, whole-component `*`, a single `**` and exclusions are supported. Ambiguous patterns and complex pnpm YAML are skipped.
   - `venv` (`rebuildable` with project files, `review` without) — Python virtualenvs holding `pyvenv.cfg`.
-  - `user-cache` — the default Bun (`~/.bun/install/cache`) and Gradle (`~/.gradle/caches`) caches are `regenerable`, as are pip, uv, npm, pnpm, Yarn, Go, Cargo and Playwright caches. Custom locations set by `BUN_INSTALL_CACHE_DIR` or `GRADLE_USER_HOME` get advice only. For Gradle, only the `caches` subdirectory counts. npx installs and Hugging Face hub and Xet caches require `review`. Writes in the last 24 hours block cleanup.
+  - `user-cache` — default caches for Bun, Gradle, pip, uv, npm, pnpm, Yarn, Go, Cargo and Playwright are `regenerable`. For Gradle, only the `caches` subdirectory qualifies (by default, `~/.gradle/caches`). npx installs and Hugging Face model and Xet caches require `review`. If an environment variable such as `PIP_CACHE_DIR` or `XDG_CACHE_HOME` moves a cache away from its default, the directory may contain unrelated files. `dwhy` marks it for `review`, gives advice and leaves it out of cleanup plans. A write in the last 24 hours blocks cleanup.
   - `git-worktree` (`review`; locked ones `blocked`) — linked worktrees untouched for 14 days (`git worktree remove`, never `--force`) and prunable missing worktrees (`git worktree prune`).
   - `stale-tree` (`review`) — directories untouched for 7 days in `~/scratch`, `~/tmp`, `~/.t3/scratch`, `~/.t3/scratch-*`, any directory containing a `.dwhy-scratch` file, or `[scratch] paths` from the [policy config](#policy-config) (which can also set the age).
   - `tool-versions` (`rebuildable`) — old rustup toolchains, uv/pyenv Pythons, nvm/fnm Node versions, `~/sdk` Go SDKs, VS Code Server versions, and old Claude Code, Codex and T3 runtime versions not active, pinned, in use by a running process, or newest.
